@@ -290,11 +290,15 @@ def load_video_frames_from_video_file_using_cv2(
         if not ret:
             break
 
-        # Convert BGR to RGB and resize
+        # Convert BGR to RGB
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_resized = cv2.resize(
-            frame_rgb, (image_size, image_size), interpolation=cv2.INTER_CUBIC
-        )
+        # Use PyTorch for resizing to ensure consistency with the model's internal upsampling/interpolation
+        # which uses F.interpolate(..., align_corners=False)
+        frame_t = torch.from_numpy(frame_rgb).permute(2, 0, 1).unsqueeze(0).float()
+        frame_resized_t = F.interpolate(
+            frame_t, size=(image_size, image_size), mode="bicubic", align_corners=False
+        ).squeeze(0).clamp(0, 255).to(torch.uint8)
+        frame_resized = frame_resized_t.permute(1, 2, 0).cpu().numpy()
         frames.append(frame_resized)
         pbar.update(1)
     cap.release()
@@ -329,11 +333,14 @@ def load_dummy_video(image_size, offload_video_to_cpu, num_frames=60):
 
 def _load_img_as_tensor(img_path, image_size):
     """Load and resize an image and convert it into a PyTorch tensor."""
-    img = Image.open(img_path).convert("RGB")
-    orig_width, orig_height = img.width, img.height
-    img = TF.resize(img, size=(image_size, image_size))
-    img = TF.to_tensor(img)
-    return img, orig_height, orig_width
+    img_pil = Image.open(img_path).convert("RGB")
+    orig_width, orig_height = img_pil.width, img_pil.height
+    # Use PyTorch for resizing to ensure consistency
+    img_t = TF.to_tensor(img_pil).unsqueeze(0)
+    img_resized_t = F.interpolate(
+        img_t, size=(image_size, image_size), mode="bicubic", align_corners=False
+    ).squeeze(0)
+    return img_resized_t, orig_height, orig_width
 
 
 class AsyncImageFrameLoader:

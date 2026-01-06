@@ -16,12 +16,12 @@ class Sam3Processor:
 
     def __init__(self, model, resolution=1008, device="cuda", confidence_threshold=0.5):
         self.model = model
-        self.resolution = resolution
+        self.resolution = getattr(model, "image_size", resolution)
         self.device = device
         self.transform = v2.Compose(
             [
                 v2.ToDtype(torch.uint8, scale=True),
-                v2.Resize(size=(resolution, resolution)),
+                v2.Resize(size=(self.resolution, self.resolution)),
                 v2.ToDtype(torch.float32, scale=True),
                 v2.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
             ]

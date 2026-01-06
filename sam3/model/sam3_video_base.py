@@ -4,6 +4,7 @@ import datetime
 import logging
 import math
 import os
+import time
 from collections import defaultdict
 from copy import deepcopy
 from enum import Enum
@@ -131,11 +132,19 @@ class Sam3VideoBase(nn.Module):
         )
         self.reconstruction_bbox_iou_thresh = reconstruction_bbox_iou_thresh
         self.reconstruction_bbox_det_score = reconstruction_bbox_det_score
+        self._last_frame_end_time = None
 
     @property
     def device(self):
         self._device = getattr(self, "_device", None) or next(self.parameters()).device
         return self._device
+
+    def _get_gpu_mem_info(self):
+        if self.device.type == "cuda":
+            allocated = torch.cuda.memory_allocated() / 1024**3
+            reserved = torch.cuda.memory_reserved() / 1024**3
+            return f", GPU Memory: Allocated {allocated:.2f} GB, Reserved {reserved:.2f} GB"
+        return ""
 
     def _init_dist_pg_cpu(self):
         # a short 3-min timeout to quickly detect any synchronization failures
@@ -174,12 +183,20 @@ class Sam3VideoBase(nn.Module):
         - `tracker_metadata_prev` manages the metadata for SAM2 objects, such as which masklet is hold on which GPUs
           it contains both global and local masklet information
         """
+        start_time = time.perf_counter()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        if self._last_frame_end_time is not None:
+             print(f"[Frame {frame_idx}] Time since last frame ended: {time.perf_counter() - self._last_frame_end_time:.4f}s{self._get_gpu_mem_info()}")
 
         # Step 1: run backbone and detector in a distributed manner -- this is done via Sam3ImageOnVideoMultiGPU,
         # a MultiGPU model (assigned to `self.detector`) that shards frames in a round-robin manner.
         # It returns a "det_out" dict for `frame_idx` and fills SAM2 backbone features for `frame_idx`
         # into `feature_cache`. Despite its distributed inference under the hood, the results would be
         # the same as if it is running backbone and detector for every frame on a single GPU.
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         det_out = self.run_backbone_and_detection(
             frame_idx=frame_idx,
             num_frames=num_frames,
@@ -189,12 +206,18 @@ class Sam3VideoBase(nn.Module):
             feature_cache=feature_cache,
             allow_new_detections=allow_new_detections,
         )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        print(f"[Frame {frame_idx}] Step 1 (backbone & detection) took: {time.perf_counter() - t0:.4f}s{self._get_gpu_mem_info()}")
 
         # Step 2: each GPU propagates its local SAM2 states to get the SAM2 prediction masks.
         # the returned `tracker_low_res_masks_global` contains the concatenated masklet predictions
         # gathered from all GPUs (as if they are propagated on a single GPU). Note that this step only
         # runs the SAM2 propagation step, but doesn't encode new memory for the predicted masks;
         # we defer memory encoding to `run_tracker_update_execution_phase` after resolving all heuristics.
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         if tracker_metadata_prev == {}:
             # initialize masklet metadata if it's uninitialized (empty dict)
             tracker_metadata_prev.update(self._initialize_metadata())
@@ -207,6 +230,9 @@ class Sam3VideoBase(nn.Module):
                 tracker_metadata_prev=tracker_metadata_prev,
             )
         )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        print(f"[Frame {frame_idx}] Step 2 (propagation) took: {time.perf_counter() - t0:.4f}s{self._get_gpu_mem_info()}")
 
         # Step 3: based on detection outputs and the propagated SAM2 prediction masks, we make plans
         # for SAM2 masklet updates (i.e. which objects to add and remove, how to load-balance them, etc).
@@ -215,6 +241,9 @@ class Sam3VideoBase(nn.Module):
         # planning will be done on the master rank (GPU 0) and the resulting plan `tracker_update_plan` is
         # broadcasted to other GPUs (to be executed in a distributed manner). This step also generates the
         # new masklet metadata `tracker_metadata_new` (based on its previous version `tracker_metadata_prev`).
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         tracker_update_plan, tracker_metadata_new = (
             self.run_tracker_update_planning_phase(
                 frame_idx=frame_idx,
@@ -228,6 +257,9 @@ class Sam3VideoBase(nn.Module):
                 is_image_only=is_image_only,
             )
         )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        print(f"[Frame {frame_idx}] Step 3 (planning) took: {time.perf_counter() - t0:.4f}s{self._get_gpu_mem_info()}")
 
         # Get reconditioning info from the update plan
         reconditioned_obj_ids = tracker_update_plan.get("reconditioned_obj_ids", set())
@@ -236,6 +268,9 @@ class Sam3VideoBase(nn.Module):
         )
 
         # Step 4: based on `tracker_update_plan`, each GPU executes the update w.r.t. its local SAM2 inference states
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         tracker_states_local_new = self.run_tracker_update_execution_phase(
             frame_idx=frame_idx,
             num_frames=num_frames,
@@ -247,9 +282,15 @@ class Sam3VideoBase(nn.Module):
             orig_vid_width=orig_vid_width,
             feature_cache=feature_cache,
         )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        print(f"[Frame {frame_idx}] Step 4 (execution) took: {time.perf_counter() - t0:.4f}s{self._get_gpu_mem_info()}")
 
         # Step 5: finally, build the outputs for this frame (it only needs to be done on GPU 0 since
         # only GPU 0 will send outputs to the server).
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         if self.rank == 0:
             obj_id_to_mask = self.build_outputs(
                 frame_idx=frame_idx,
@@ -268,6 +309,9 @@ class Sam3VideoBase(nn.Module):
             obj_id_to_score = tracker_metadata_new["obj_id_to_score"]
         else:
             obj_id_to_mask, obj_id_to_score = {}, {}  # dummy outputs on other GPUs
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        print(f"[Frame {frame_idx}] Step 5 (build outputs) took: {time.perf_counter() - t0:.4f}s{self._get_gpu_mem_info()}")
         # a few statistics for the current frame as a part of the output
         frame_stats = {
             "num_obj_tracked": np.sum(tracker_metadata_new["num_obj_per_gpu"]),
@@ -281,6 +325,11 @@ class Sam3VideoBase(nn.Module):
             tracker_metadata_new["obj_id_to_tracker_score_frame_wise"][
                 frame_idx
             ].update(dict(zip(tracker_obj_ids, tracker_obj_scores_global)))
+        
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self._last_frame_end_time = time.perf_counter()
+        print(f"[Frame {frame_idx}] Total _det_track_one_frame took: {self._last_frame_end_time - start_time:.4f}s{self._get_gpu_mem_info()}")
         return (
             obj_id_to_mask,  # a dict: obj_id --> output mask
             obj_id_to_score,  # a dict: obj_id --> output score (prob)

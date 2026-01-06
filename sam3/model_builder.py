@@ -1,12 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
 import os
+import math
 from typing import Optional
 
 import pkg_resources
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from iopath.common.file_io import g_pathmgr
 from sam3.model.decoder import (
@@ -68,11 +70,11 @@ def _create_position_encoding(precompute_resolution=None):
     )
 
 
-def _create_vit_backbone(compile_mode=None):
+def _create_vit_backbone(image_size=1008, compile_mode=None):
     """Create ViT backbone for visual feature extraction."""
     return ViT(
-        img_size=1008,
-        pretrain_img_size=336,
+        img_size=image_size,
+        pretrain_img_size=image_size,
         patch_size=14,
         embed_dim=1024,
         depth=32,
@@ -152,7 +154,7 @@ def _create_transformer_encoder() -> TransformerEncoderFusion:
     return encoder
 
 
-def _create_transformer_decoder() -> TransformerDecoder:
+def _create_transformer_decoder(resolution=1008) -> TransformerDecoder:
     """Create transformer decoder with its layer."""
     decoder_layer = TransformerDecoderLayer(
         activation="relu",
@@ -181,7 +183,7 @@ def _create_transformer_decoder() -> TransformerDecoder:
         frozen=False,
         interaction_layer=None,
         dac_use_selfatt_ln=True,
-        resolution=1008,
+        resolution=resolution,
         stride=14,
         use_act_checkpoint=True,
         presence_token=True,
@@ -329,7 +331,7 @@ def _create_sam3_model(
     return model
 
 
-def _create_tracker_maskmem_backbone():
+def _create_tracker_maskmem_backbone(image_size=1008):
     """Create the SAM3 Tracker memory encoder."""
     # Position encoding for mask memory backbone
     position_encoding = PositionEmbeddingSine(
@@ -337,12 +339,17 @@ def _create_tracker_maskmem_backbone():
         normalize=True,
         scale=None,
         temperature=10000,
-        precompute_resolution=1008,
+        precompute_resolution=image_size,
     )
 
     # Mask processing components
+    # The mask is downsampled by total_stride=16 to match the top-level feature size.
+    # We first interpolate the mask to (image_size // backbone_stride) * 16.
+    backbone_stride = 14
+    feat_size = image_size // backbone_stride
+    interpol_size = feat_size * 16
     mask_downsampler = SimpleMaskDownSampler(
-        kernel_size=3, stride=2, padding=1, interpol_size=[1152, 1152]
+        kernel_size=3, stride=2, padding=1, interpol_size=[interpol_size, interpol_size]
     )
 
     cx_block_layer = CXBlock(
@@ -431,7 +438,10 @@ def _create_tracker_transformer():
 
 
 def build_tracker(
-    apply_temporal_disambiguation: bool, with_backbone: bool = False, compile_mode=None
+    apply_temporal_disambiguation: bool,
+    with_backbone: bool = False,
+    compile_mode=None,
+    image_size=1008,
 ) -> Sam3TrackerPredictor:
     """
     Build the SAM3 Tracker module for video tracking.
@@ -441,15 +451,17 @@ def build_tracker(
     """
 
     # Create model components
-    maskmem_backbone = _create_tracker_maskmem_backbone()
+    maskmem_backbone = _create_tracker_maskmem_backbone(image_size=image_size)
     transformer = _create_tracker_transformer()
     backbone = None
     if with_backbone:
-        vision_backbone = _create_vision_backbone(compile_mode=compile_mode)
+        vision_backbone = _create_vision_backbone(
+            image_size=image_size, compile_mode=compile_mode
+        )
         backbone = SAM3VLBackbone(scalp=1, visual=vision_backbone, text=None)
     # Create the Tracker module
     model = Sam3TrackerPredictor(
-        image_size=1008,
+        image_size=image_size,
         num_maskmem=7,
         backbone=backbone,
         backbone_stride=14,
@@ -498,13 +510,15 @@ def _create_text_encoder(bpe_path: str) -> VETextEncoder:
 
 
 def _create_vision_backbone(
-    compile_mode=None, enable_inst_interactivity=True
+    image_size=1008, compile_mode=None, enable_inst_interactivity=True
 ) -> Sam3DualViTDetNeck:
     """Create SAM3 visual backbone with ViT and neck."""
     # Position encoding
-    position_encoding = _create_position_encoding(precompute_resolution=1008)
+    position_encoding = _create_position_encoding(precompute_resolution=image_size)
     # ViT backbone
-    vit_backbone: ViT = _create_vit_backbone(compile_mode=compile_mode)
+    vit_backbone: ViT = _create_vit_backbone(
+        image_size=image_size, compile_mode=compile_mode
+    )
     vit_neck: Sam3DualViTDetNeck = _create_vit_neck(
         position_encoding,
         vit_backbone,
@@ -514,37 +528,130 @@ def _create_vision_backbone(
     return vit_neck
 
 
-def _create_sam3_transformer(has_presence_token: bool = True) -> TransformerWrapper:
+def _create_sam3_transformer(
+    image_size=1008, has_presence_token: bool = True
+) -> TransformerWrapper:
     """Create SAM3 transformer encoder and decoder."""
     encoder: TransformerEncoderFusion = _create_transformer_encoder()
-    decoder: TransformerDecoder = _create_transformer_decoder()
+    decoder: TransformerDecoder = _create_transformer_decoder(resolution=image_size)
 
     return TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
 
 
-def _load_checkpoint(model, checkpoint_path):
+def _interpolate_checkpoint(ckpt_state_dict, model_state_dict):
+    """Interpolate positional embeddings in the checkpoint if the resolution changed."""
+    for key in list(ckpt_state_dict.keys()):
+        if key in model_state_dict:
+            target_shape = model_state_dict[key].shape
+            source_shape = ckpt_state_dict[key].shape
+            if source_shape != target_shape:
+                if "pos_embed" in key:
+                    # Absolute positional embedding (1, N, C)
+                    pos_embed = ckpt_state_dict[key]
+                    dim = pos_embed.shape[-1]
+
+                    # Check for cls token.
+                    # If N is not a perfect square, it likely has a cls token.
+                    num_pos = pos_embed.shape[1]
+                    sqrt_n = int(math.sqrt(num_pos))
+                    if sqrt_n * sqrt_n == num_pos:
+                        has_cls_token = False
+                    else:
+                        has_cls_token = True
+
+                    if has_cls_token:
+                        cls_token = pos_embed[:, :1]
+                        pos_embed = pos_embed[:, 1:]
+
+                    old_grid_size = int(math.sqrt(pos_embed.shape[1]))
+                    new_grid_size = int(
+                        math.sqrt(target_shape[1] - (1 if has_cls_token else 0))
+                    )
+
+                    print(
+                        f"Interpolating {key}: {old_grid_size}x{old_grid_size} -> {new_grid_size}x{new_grid_size}"
+                    )
+                    pos_embed = pos_embed.reshape(
+                        1, old_grid_size, old_grid_size, dim
+                    ).permute(0, 3, 1, 2)
+                    pos_embed = F.interpolate(
+                        pos_embed,
+                        size=(new_grid_size, new_grid_size),
+                        mode="bicubic",
+                        align_corners=True,
+                    )
+                    pos_embed = pos_embed.permute(0, 2, 3, 1).flatten(1, 2)
+                    if has_cls_token:
+                        pos_embed = torch.cat([cls_token, pos_embed], dim=1)
+                    ckpt_state_dict[key] = pos_embed
+                elif "rel_pos" in key:
+                    # Relative positional embedding (L, head_dim)
+                    print(f"Interpolating {key}: {source_shape} -> {target_shape}")
+                    rel_pos = ckpt_state_dict[key]
+                    new_L = target_shape[0]
+                    rel_pos = (
+                        rel_pos.transpose(0, 1).unsqueeze(0)
+                    )  # (1, head_dim, old_L)
+                    rel_pos = F.interpolate(
+                        rel_pos, size=new_L, mode="linear", align_corners=True
+                    )
+                    rel_pos = rel_pos.squeeze(0).transpose(0, 1)
+                    ckpt_state_dict[key] = rel_pos
+                elif "freqs_cis" in key:
+                    # Use the model's own recomputed version instead of mismatching checkpoint version
+                    # This avoids 'Missing key' errors when strict=True
+                    print(
+                        f"Using model's recomputed {key} due to shape mismatch: {source_shape} vs {target_shape}"
+                    )
+                    ckpt_state_dict[key] = model_state_dict[key]
+    return ckpt_state_dict
+
+
+def _load_checkpoint(model, checkpoint_path, strict=False):
     """Load model checkpoint from file."""
     with g_pathmgr.open(checkpoint_path, "rb") as f:
         ckpt = torch.load(f, map_location="cpu", weights_only=True)
     if "model" in ckpt and isinstance(ckpt["model"], dict):
         ckpt = ckpt["model"]
-    sam3_image_ckpt = {
-        k.replace("detector.", ""): v for k, v in ckpt.items() if "detector" in k
-    }
-    if model.inst_interactive_predictor is not None:
-        sam3_image_ckpt.update(
-            {
-                k.replace("tracker.", "inst_interactive_predictor.model."): v
-                for k, v in ckpt.items()
-                if "tracker" in k
-            }
-        )
-    missing_keys, _ = model.load_state_dict(sam3_image_ckpt, strict=False)
+
+    model_state_dict = model.state_dict()
+
+    # Determine model type and adjust checkpoint keys
+    if hasattr(model, "detector") and hasattr(model, "tracker"):
+        # Video model logic
+        state_dict_to_load = ckpt
+    elif hasattr(model, "inst_interactive_predictor"):
+        # Image model logic
+        state_dict_to_load = {
+            k.replace("detector.", ""): v for k, v in ckpt.items() if "detector" in k
+        }
+        inst_predictor = getattr(model, "inst_interactive_predictor", None)
+        if inst_predictor is not None:
+            state_dict_to_load.update(
+                {
+                    k.replace("tracker.", "inst_interactive_predictor.model."): v
+                    for k, v in ckpt.items()
+                    if "tracker" in k
+                }
+            )
+    else:
+        # Fallback for other variants or if key mapping is already applied
+        state_dict_to_load = ckpt
+
+    # If mapping failed to find any matching keys, try using the checkpoint as is
+    if not any(k in model_state_dict for k in state_dict_to_load.keys()):
+        state_dict_to_load = ckpt
+
+    # Interpolate positional embeddings if resolution changed
+    state_dict_to_load = _interpolate_checkpoint(state_dict_to_load, model_state_dict)
+
+    missing_keys, unexpected_keys = model.load_state_dict(state_dict_to_load, strict=strict)
+    if missing_keys:
+        print(f"Missing keys: {len(missing_keys)}")
+    if unexpected_keys:
+        print(f"Unexpected keys: {len(unexpected_keys)}")
     if len(missing_keys) > 0:
-        print(
-            f"loaded {checkpoint_path} and found "
-            f"missing and/or unexpected keys:\n{missing_keys=}"
-        )
+        print(f"Warning: {len(missing_keys)} missing keys during checkpoint loading.")
 
 
 def _setup_device_and_mode(model, device, eval_mode):
@@ -565,6 +672,7 @@ def build_sam3_image_model(
     enable_segmentation=True,
     enable_inst_interactivity=False,
     compile=False,
+    image_size=1008,
 ):
     """
     Build SAM3 image model
@@ -577,6 +685,7 @@ def build_sam3_image_model(
         enable_segmentation: Whether to enable segmentation head
         enable_inst_interactivity: Whether to enable instance interactivity (SAM 1 task)
         compile_mode: To enable compilation, set to "default"
+        image_size: The resolution to use for the model (square)
 
     Returns:
         A SAM3 image model
@@ -589,7 +698,9 @@ def build_sam3_image_model(
     # Create visual components
     compile_mode = "default" if compile else None
     vision_encoder = _create_vision_backbone(
-        compile_mode=compile_mode, enable_inst_interactivity=enable_inst_interactivity
+        image_size=image_size,
+        compile_mode=compile_mode,
+        enable_inst_interactivity=enable_inst_interactivity,
     )
 
     # Create text components
@@ -599,7 +710,7 @@ def build_sam3_image_model(
     backbone = _create_vl_backbone(vision_encoder, text_encoder)
 
     # Create transformer components
-    transformer = _create_sam3_transformer()
+    transformer = _create_sam3_transformer(image_size=image_size)
 
     # Create dot product scoring
     dot_prod_scoring = _create_dot_product_scoring()
@@ -614,7 +725,9 @@ def build_sam3_image_model(
     # Create geometry encoder
     input_geometry_encoder = _create_geometry_encoder()
     if enable_inst_interactivity:
-        sam3_pvs_base = build_tracker(apply_temporal_disambiguation=False)
+        sam3_pvs_base = build_tracker(
+            apply_temporal_disambiguation=False, image_size=image_size
+        )
         inst_predictor = SAM3InteractiveImagePredictor(sam3_pvs_base)
     else:
         inst_predictor = None
@@ -659,6 +772,7 @@ def build_sam3_video_model(
     apply_temporal_disambiguation: bool = True,
     device="cuda" if torch.cuda.is_available() else "cpu",
     compile=False,
+    image_size=1008,
 ) -> Sam3VideoInferenceWithInstanceInteractivity:
     """
     Build SAM3 dense tracking model.
@@ -666,6 +780,7 @@ def build_sam3_video_model(
     Args:
         checkpoint_path: Optional path to checkpoint file
         bpe_path: Path to the BPE tokenizer file
+        image_size: The resolution to use for the model (square)
 
     Returns:
         Sam3VideoInferenceWithInstanceInteractivity: The instantiated dense tracking model
@@ -676,13 +791,18 @@ def build_sam3_video_model(
         )
 
     # Build Tracker module
-    tracker = build_tracker(apply_temporal_disambiguation=apply_temporal_disambiguation)
+    tracker = build_tracker(
+        apply_temporal_disambiguation=apply_temporal_disambiguation,
+        image_size=image_size,
+    )
 
     # Build Detector components
-    visual_neck = _create_vision_backbone()
+    visual_neck = _create_vision_backbone(image_size=image_size)
     text_encoder = _create_text_encoder(bpe_path)
     backbone = SAM3VLBackbone(scalp=1, visual=visual_neck, text=text_encoder)
-    transformer = _create_sam3_transformer(has_presence_token=has_presence_token)
+    transformer = _create_sam3_transformer(
+        image_size=image_size, has_presence_token=has_presence_token
+    )
     segmentation_head: UniversalSegmentationHead = _create_segmentation_head()
     input_geometry_encoder = _create_geometry_encoder()
 
@@ -736,7 +856,7 @@ def build_sam3_video_model(
             recondition_every_nth_frame=16,
             masklet_confirmation_enable=False,
             decrease_trk_keep_alive_for_empty_masklets=False,
-            image_size=1008,
+            image_size=image_size,
             image_mean=(0.5, 0.5, 0.5),
             image_std=(0.5, 0.5, 0.5),
             compile_model=compile,
@@ -763,7 +883,7 @@ def build_sam3_video_model(
             recondition_every_nth_frame=0,
             masklet_confirmation_enable=False,
             decrease_trk_keep_alive_for_empty_masklets=False,
-            image_size=1008,
+            image_size=image_size,
             image_mean=(0.5, 0.5, 0.5),
             image_std=(0.5, 0.5, 0.5),
             compile_model=compile,
@@ -773,18 +893,7 @@ def build_sam3_video_model(
     if load_from_HF and checkpoint_path is None:
         checkpoint_path = download_ckpt_from_hf()
     if checkpoint_path is not None:
-        with g_pathmgr.open(checkpoint_path, "rb") as f:
-            ckpt = torch.load(f, map_location="cpu", weights_only=True)
-        if "model" in ckpt and isinstance(ckpt["model"], dict):
-            ckpt = ckpt["model"]
-
-        missing_keys, unexpected_keys = model.load_state_dict(
-            ckpt, strict=strict_state_dict_loading
-        )
-        if missing_keys:
-            print(f"Missing keys: {missing_keys}")
-        if unexpected_keys:
-            print(f"Unexpected keys: {unexpected_keys}")
+        _load_checkpoint(model, checkpoint_path, strict=strict_state_dict_loading)
 
     model.to(device=device)
     return model
