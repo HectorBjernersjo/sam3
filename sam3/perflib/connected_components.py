@@ -39,6 +39,10 @@ def connected_components_cpu(input_tensor: torch.Tensor):
         ), "Input tensor must be (B, H, W) or (B, 1, H, W)."
 
     batch_size = input_tensor.shape[0]
+    if batch_size == 0:
+        return torch.zeros(out_shape, device=input_tensor.device, dtype=torch.long), \
+               torch.zeros(out_shape, device=input_tensor.device, dtype=torch.long)
+
     labels_list = []
     counts_list = []
     for b in range(batch_size):

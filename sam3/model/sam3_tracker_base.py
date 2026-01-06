@@ -4,6 +4,14 @@ import logging
 
 import torch
 import torch.nn.functional as F
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.vl_combiner import SAM3VLBackbone
+    from sam3.model.model_misc import TransformerWrapper
+    from sam3.model.memory import SimpleMaskEncoder
+    from sam3.sam.mask_decoder import MaskDecoder
+    from sam3.sam.prompt_encoder import PromptEncoder
 
 from sam3.model.memory import SimpleMaskEncoder
 
@@ -25,6 +33,12 @@ NO_OBJ_SCORE = -1024.0
 
 
 class Sam3TrackerBase(torch.nn.Module):
+    backbone: Optional["SAM3VLBackbone"]
+    transformer: "TransformerWrapper"
+    maskmem_backbone: "SimpleMaskEncoder"
+    sam_prompt_encoder: "PromptEncoder"
+    sam_mask_decoder: "MaskDecoder"
+
     def __init__(
         self,
         backbone,
@@ -164,10 +178,12 @@ class Sam3TrackerBase(torch.nn.Module):
             return torch.zeros(len(rel_pos_list), self.mem_dim, device=device)
 
         t_diff_max = max_abs_pos - 1 if max_abs_pos is not None else 1
-        pos_enc = (
-            torch.tensor(rel_pos_list).pin_memory().to(device=device, non_blocking=True)
-            / t_diff_max
-        )
+        tensor = torch.tensor(rel_pos_list)
+        if device.type == "cuda":
+            tensor = tensor.pin_memory().to(device=device, non_blocking=True)
+        else:
+            tensor = tensor.to(device=device)
+        pos_enc = tensor / t_diff_max
         tpos_dim = self.hidden_dim
         pos_enc = get_1d_sine_pe(pos_enc, dim=tpos_dim)
         pos_enc = self.obj_ptr_tpos_proj(pos_enc)
@@ -654,14 +670,14 @@ class Sam3TrackerBase(torch.nn.Module):
                     continue  # skip padding frames
                 # "maskmem_features" might have been offloaded to CPU in demo use cases,
                 # so we load it back to GPU (it's a no-op if it's already on GPU).
-                feats = prev["maskmem_features"].cuda(non_blocking=True)
+                feats = prev["maskmem_features"].to(device=device, non_blocking=True)
                 seq_len = feats.shape[-2] * feats.shape[-1]
                 to_cat_prompt.append(feats.flatten(2).permute(2, 0, 1))
                 to_cat_prompt_mask.append(
                     torch.zeros(B, seq_len, device=device, dtype=bool)
                 )
                 # Spatial positional encoding (it might have been offloaded to CPU in eval)
-                maskmem_enc = prev["maskmem_pos_enc"][-1].cuda()
+                maskmem_enc = prev["maskmem_pos_enc"][-1].to(device=device)
                 maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
 
                 if (

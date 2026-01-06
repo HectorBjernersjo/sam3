@@ -320,7 +320,7 @@ class PatchEmbed(nn.Module):
         """
         super().__init__()
 
-        self.proj = nn.Conv2d(
+        self.proj: nn.Conv2d = nn.Conv2d(
             in_chans,
             embed_dim,
             kernel_size=kernel_size,
@@ -375,8 +375,8 @@ class Attention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.cls_token = cls_token
 
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
-        self.proj = nn.Linear(dim, dim)
+        self.qkv: nn.Linear = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.proj: nn.Linear = nn.Linear(dim, dim)
 
         # rel_pos embeddings and rope
         self.use_rel_pos = use_rel_pos

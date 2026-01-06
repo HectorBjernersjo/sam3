@@ -54,8 +54,8 @@ class TransformerEncoderLayer(nn.Module):
         self.d_model = d_model
         self.dim_feedforward = dim_feedforward
         self.dropout_value = dropout
-        self.self_attn = self_attention
-        self.cross_attn_image = cross_attention
+        self.self_attn: nn.Module = self_attention
+        self.cross_attn_image: nn.Module = cross_attention
 
         # Implementation of Feedforward model
         self.linear1 = nn.Linear(d_model, dim_feedforward)
@@ -277,11 +277,11 @@ class TransformerEncoder(nn.Module):
         use_act_checkpoint: bool = False,
     ):
         super().__init__()
-        self.layers = get_clones(layer, num_layers)
+        self.layers: nn.ModuleList = get_clones(layer, num_layers)
         self.num_layers = num_layers
 
         self.num_feature_levels = num_feature_levels
-        self.level_embed = None
+        self.level_embed: Optional[nn.Parameter] = None
         if num_feature_levels > 1:
             self.level_embed = nn.Parameter(torch.Tensor(num_feature_levels, d_model))
 
@@ -498,7 +498,7 @@ class TransformerEncoderFusion(TransformerEncoder):
         )
         self.add_pooled_text_to_img_feat = add_pooled_text_to_img_feat
         if self.add_pooled_text_to_img_feat:
-            self.text_pooling_proj = nn.Linear(d_model, d_model)
+            self.text_pooling_proj: nn.Module = nn.Linear(d_model, d_model)
         self.pool_text_with_mask = pool_text_with_mask
         if compile_mode is not None:
             self.forward = torch.compile(

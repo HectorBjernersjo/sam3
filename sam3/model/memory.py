@@ -1,7 +1,10 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
 import math
-from typing import Tuple
+from typing import Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.position_encoding import PositionEmbeddingSine
 
 import torch
 import torch.nn as nn
@@ -156,6 +159,10 @@ class SimpleFuser(nn.Module):
 
 
 class SimpleMaskEncoder(nn.Module):
+    mask_downsampler: SimpleMaskDownSampler
+    fuser: SimpleFuser
+    position_encoding: "PositionEmbeddingSine"
+
     def __init__(
         self,
         out_dim,

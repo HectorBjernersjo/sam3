@@ -1,7 +1,10 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
 from collections import OrderedDict
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.tokenizer_ve import SimpleTokenizer
 
 import torch
 import torch.nn as nn
@@ -162,6 +165,8 @@ def text_global_pool(
 
 
 class TextTransformer(nn.Module):
+    transformer: Transformer
+
     def __init__(
         self,
         context_length: int = 77,
@@ -251,6 +256,9 @@ class TextTransformer(nn.Module):
 
 
 class VETextEncoder(nn.Module):
+    tokenizer: "SimpleTokenizer"
+    encoder: TextTransformer
+
     def __init__(
         self,
         d_model: int,

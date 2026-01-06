@@ -2,6 +2,7 @@
 
 import logging
 from collections import defaultdict
+from typing import Any, Dict, List, Set, Tuple, Optional, Union, Generator
 
 import numpy as np
 import torch
@@ -18,10 +19,13 @@ from sam3.model.io_utils import IMAGE_EXTS, load_resource_as_video_frames
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
 from sam3.model.utils.misc import copy_data_to_device
+from sam3.model.inference_state import VideoInferenceState, TrackerInferenceState
 from sam3.perflib.compile import compile_wrapper, shape_logging_wrapper
 from sam3.perflib.masks_ops import masks_to_boxes as perf_masks_to_boxes
 from torchvision.ops import masks_to_boxes
 from tqdm.auto import tqdm
+
+from torch import Tensor
 
 logger = get_logger(__name__)
 
@@ -32,12 +36,12 @@ class Sam3VideoInference(Sam3VideoBase):
 
     def __init__(
         self,
-        image_size=1008,
-        image_mean=(0.5, 0.5, 0.5),
-        image_std=(0.5, 0.5, 0.5),
-        compile_model=False,
-        **kwargs,
-    ):
+        image_size: int = 1008,
+        image_mean: Tuple[float, float, float] = (0.5, 0.5, 0.5),
+        image_std: Tuple[float, float, float] = (0.5, 0.5, 0.5),
+        compile_model: bool = False,
+        **kwargs: Any,
+    ) -> None:
         """
         hotstart_delay: int, the delay (in #frames) before the model starts to yield output, 0 to disable hotstart delay.
         hotstart_unmatch_thresh: int, remove the object if it has this many unmatched frames within its hotstart_delay period.
@@ -53,64 +57,66 @@ class Sam3VideoInference(Sam3VideoBase):
     @torch.inference_mode()
     def init_state(
         self,
-        resource_path,
-        offload_video_to_cpu=False,
-        async_loading_frames=False,
-        video_loader_type="cv2",
-    ):
+        resource_path: Union[str, List[str]],
+        offload_video_to_cpu: bool = False,
+        async_loading_frames: bool = False,
+        video_loader_type: str = "cv2",
+    ) -> VideoInferenceState:
         """Initialize an inference state from `resource_path` (an image or a video)."""
+        # Convert offload_video_to_cpu to device parameter
+        device = torch.device("cpu") if offload_video_to_cpu else self.device
         images, orig_height, orig_width = load_resource_as_video_frames(
             resource_path=resource_path,
             image_size=self.image_size,
-            offload_video_to_cpu=offload_video_to_cpu,
+            device=device,
             img_mean=self.image_mean,
             img_std=self.image_std,
             async_loading_frames=async_loading_frames,
             video_loader_type=video_loader_type,
         )
-        inference_state = {}
-        inference_state["image_size"] = self.image_size
-        inference_state["num_frames"] = len(images)
+        inference_state = VideoInferenceState()
+        inference_state.image_size = self.image_size
+        inference_state.num_frames = len(images)
         # the original video height and width, used for resizing final output scores
-        inference_state["orig_height"] = orig_height
-        inference_state["orig_width"] = orig_width
+        inference_state.orig_height = orig_height
+        inference_state.orig_width = orig_width
         # values that don't change across frames (so we only need to hold one copy of them)
-        inference_state["constants"] = {}
+        inference_state.constants = {}
         # inputs on each frame
         self._construct_initial_input_batch(inference_state, images)
         # initialize extra states
-        inference_state["tracker_inference_states"] = []
-        inference_state["tracker_metadata"] = {}
-        inference_state["feature_cache"] = {}
-        inference_state["cached_frame_outputs"] = {}
-        inference_state["action_history"] = []  # for logging user actions
-        inference_state["is_image_only"] = is_image_type(resource_path)
+        inference_state.tracker_inference_states = []
+        inference_state.tracker_metadata = {}
+        inference_state.feature_cache = {}
+        inference_state.cached_frame_outputs = {}
+        inference_state.action_history = []  # for logging user actions
+        inference_state.is_image_only = is_image_type(resource_path)
         return inference_state
 
     @torch.inference_mode()
-    def reset_state(self, inference_state):
+    def reset_state(self, inference_state: VideoInferenceState) -> None:
         """Revert `inference_state` to what it was right after initialization."""
-        inference_state["input_batch"].find_text_batch[0] = "<text placeholder>"
-        inference_state["text_prompt"] = None
-        for t in range(inference_state["num_frames"]):
-            inference_state["input_batch"].find_inputs[t].text_ids[...] = 0
+        inference_state.input_batch.find_text_batch[0] = "<text placeholder>"
+        inference_state.text_prompt = None
+        for t in range(inference_state.num_frames):
+            inference_state.input_batch.find_inputs[t].text_ids[...] = 0
             # constructing an output list in inference state (we start with an empty list)
-            inference_state["previous_stages_out"][t] = None
-            inference_state["per_frame_raw_point_input"][t] = None
-            inference_state["per_frame_raw_box_input"][t] = None
-            inference_state["per_frame_visual_prompt"][t] = None
-            inference_state["per_frame_geometric_prompt"][t] = None
-            inference_state["per_frame_cur_step"][t] = 0
+            inference_state.previous_stages_out[t] = None
+            inference_state.per_frame_raw_point_input[t] = None
+            inference_state.per_frame_raw_box_input[t] = None
+            inference_state.per_frame_visual_prompt[t] = None
+            inference_state.per_frame_geometric_prompt[t] = None
+            inference_state.per_frame_cur_step[t] = 0
 
-        inference_state["visual_prompt_embed"] = None
-        inference_state["visual_prompt_mask"] = None
-        inference_state["tracker_inference_states"].clear()
-        inference_state["tracker_metadata"].clear()
-        inference_state["feature_cache"].clear()
-        inference_state["cached_frame_outputs"].clear()
-        inference_state["action_history"].clear()  # for logging user actions
+        inference_state.visual_prompt_embed = None
+        inference_state.visual_prompt_mask = None
+        inference_state.tracker_inference_states.clear()
+        inference_state.tracker_metadata.clear()
+        inference_state.feature_cache.clear()
+        inference_state.cached_frame_outputs.clear()
+        inference_state.action_history.clear()  # for logging user actions
 
-    def _construct_initial_input_batch(self, inference_state, images):
+    def _construct_initial_input_batch(self, inference_state: VideoInferenceState, images: Tensor) -> None:
         """Construct an initial `BatchedDatapoint` instance as input."""
         # 1) img_batch
         num_frames = len(images)
@@ -127,11 +133,11 @@ class Sam3VideoInference(Sam3VideoBase):
             FindStage(
                 img_ids=[stage_id],
                 text_ids=[0],
-                input_boxes=[torch.zeros(input_box_embedding_dim)],
-                input_boxes_mask=[torch.empty(0, dtype=torch.bool)],
-                input_boxes_label=[torch.empty(0, dtype=torch.long)],
-                input_points=[torch.empty(0, input_points_embedding_dim)],
-                input_points_mask=[torch.empty(0)],
+                input_boxes=[torch.zeros(input_box_embedding_dim, device=device)],
+                input_boxes_mask=[torch.empty(0, dtype=torch.bool, device=device)],
+                input_boxes_label=[torch.empty(0, dtype=torch.long, device=device)],
+                input_points=[torch.empty(0, input_points_embedding_dim, device=device)],
+                input_points_mask=[torch.empty(0, device=device)],
                 object_ids=[],
             )
             for stage_id in range(num_frames)
@@ -148,11 +154,11 @@ class Sam3VideoInference(Sam3VideoBase):
             find_metadatas=[None] * num_frames,
         )
         input_batch = copy_data_to_device(input_batch, device, non_blocking=True)
-        inference_state["input_batch"] = input_batch
+        inference_state.input_batch = input_batch
 
         # construct the placeholder interactive prompts and tracking queries
         bs = 1
-        inference_state["constants"]["empty_geometric_prompt"] = Prompt(
+        inference_state.constants["empty_geometric_prompt"] = Prompt(
             box_embeddings=torch.zeros(0, bs, 4, device=device),
             box_mask=torch.zeros(bs, 0, device=device, dtype=torch.bool),
             box_labels=torch.zeros(0, bs, device=device, dtype=torch.long),
@@ -162,20 +168,22 @@ class Sam3VideoInference(Sam3VideoBase):
         )
 
         # constructing an output list in inference state (we start with an empty list)
-        inference_state["previous_stages_out"] = [None] * num_frames
-        inference_state["text_prompt"] = None
-        inference_state["per_frame_raw_point_input"] = [None] * num_frames
-        inference_state["per_frame_raw_box_input"] = [None] * num_frames
-        inference_state["per_frame_visual_prompt"] = [None] * num_frames
-        inference_state["per_frame_geometric_prompt"] = [None] * num_frames
-        inference_state["per_frame_cur_step"] = [0] * num_frames
+        inference_state.previous_stages_out = [None] * num_frames
+        inference_state.text_prompt = None
+        inference_state.per_frame_raw_point_input = [None] * num_frames
+        inference_state.per_frame_raw_box_input = [None] * num_frames
+        inference_state.per_frame_visual_prompt = [None] * num_frames
+        inference_state.per_frame_geometric_prompt = [None] * num_frames
+        inference_state.per_frame_cur_step = [0] * num_frames
 
         # placeholders for cached outputs
         # (note: currently, a single visual prompt embedding is shared for all frames)
-        inference_state["visual_prompt_embed"] = None
-        inference_state["visual_prompt_mask"] = None
+        inference_state.visual_prompt_embed = None
+        inference_state.visual_prompt_mask = None
 
-    def _get_visual_prompt(self, inference_state, frame_idx, boxes_cxcywh, box_labels):
+    def _get_visual_prompt(
+        self, inference_state: VideoInferenceState, frame_idx: int, boxes_cxcywh: Tensor, box_labels: Tensor
+    ) -> Tuple[Tensor, Tensor, Optional[Prompt]]:
         """
         Handle the case of visual prompt. Currently, in the inference API we do not
         explicitly distinguish between initial box as visual prompt vs subsequent boxes
@@ -185,8 +193,8 @@ class Sam3VideoInference(Sam3VideoBase):
         # we treat the first added box prompt as a visual prompt; otherwise, we treat
         # the first box just as a refinement prompt.
         is_new_visual_prompt = (
-            inference_state["per_frame_visual_prompt"][frame_idx] is None
-            and inference_state["previous_stages_out"][frame_idx] is None
+            inference_state.per_frame_visual_prompt[frame_idx] is None
+            and inference_state.previous_stages_out[frame_idx] is None
         )
         if is_new_visual_prompt:
             if boxes_cxcywh.size(0) != 1:
@@ -206,23 +214,23 @@ class Sam3VideoInference(Sam3VideoBase):
                 point_mask=None,
                 point_labels=None,
             )
-            inference_state["per_frame_visual_prompt"][frame_idx] = new_visual_prompt
+            inference_state.per_frame_visual_prompt[frame_idx] = new_visual_prompt
         else:
             new_visual_prompt = None
 
         # `boxes_cxcywh` and `box_labels` contains all the raw box inputs added so far
         # strip any visual prompt from the input boxes (for geometric prompt encoding)
-        if inference_state["per_frame_visual_prompt"][frame_idx] is not None:
+        if inference_state.per_frame_visual_prompt[frame_idx] is not None:
             boxes_cxcywh = boxes_cxcywh[1:]
             box_labels = box_labels[1:]
 
         return boxes_cxcywh, box_labels, new_visual_prompt
 
     def _get_processing_order(
-        self, inference_state, start_frame_idx, max_frame_num_to_track, reverse
-    ):
-        num_frames = inference_state["num_frames"]
-        previous_stages_out = inference_state["previous_stages_out"]
+        self, inference_state: VideoInferenceState, start_frame_idx: Optional[int], max_frame_num_to_track: Optional[int], reverse: bool
+    ) -> Tuple[range, int]:
+        num_frames = inference_state.num_frames
+        previous_stages_out = inference_state.previous_stages_out
         if all(out is None for out in previous_stages_out) and start_frame_idx is None:
             raise RuntimeError(
                 "No prompts are received on any frames. Please add prompt on at least one frame before propagation."
@@ -249,11 +257,11 @@ class Sam3VideoInference(Sam3VideoBase):
     @torch.inference_mode()
     def propagate_in_video(
         self,
-        inference_state,
-        start_frame_idx=None,
-        max_frame_num_to_track=None,
-        reverse=False,
-    ):
+        inference_state: VideoInferenceState,
+        start_frame_idx: Optional[int] = None,
+        max_frame_num_to_track: Optional[int] = None,
+        reverse: bool = False,
+    ) -> Generator[Tuple[int, Optional[Dict[str, Any]]], None, None]:
         """
         Propagate the prompts to get grounding results for the entire video. This method
         is a generator and yields inference outputs for all frames in the range specified
@@ -273,7 +281,7 @@ class Sam3VideoInference(Sam3VideoBase):
         )
 
         # Store max_frame_num_to_track in feature_cache for downstream methods
-        inference_state["feature_cache"]["tracking_bounds"] = {
+        inference_state.feature_cache["tracking_bounds"] = {
             "max_frame_num_to_track": max_frame_num_to_track,
             "propagate_in_video_start_frame_idx": start_frame_idx,
         }
@@ -326,7 +334,7 @@ class Sam3VideoInference(Sam3VideoBase):
                     )
 
                     # Clamp the frame index to stay within video bounds
-                    num_frames = inference_state["num_frames"]
+                    num_frames = inference_state.num_frames
                     unconfirmed_status_frame_idx = max(
                         0, min(unconfirmed_status_frame_idx, num_frames - 1)
                     )
@@ -354,17 +362,17 @@ class Sam3VideoInference(Sam3VideoBase):
                     postprocessed_out = None  # no output on other GPUs
                 yield yield_frame_idx, postprocessed_out
 
-    def _run_single_frame_inference(self, inference_state, frame_idx, reverse):
+    def _run_single_frame_inference(self, inference_state: VideoInferenceState, frame_idx: int, reverse: bool) -> dict[str, Any]:
         """
         Perform inference on a single frame and get its inference results. This would
         also update `inference_state`.
         """
         # prepare inputs
-        input_batch = inference_state["input_batch"]
-        tracker_states_local = inference_state["tracker_inference_states"]
-        has_text_prompt = inference_state["text_prompt"] is not None
+        input_batch = inference_state.input_batch
+        tracker_states_local = inference_state.tracker_inference_states
+        has_text_prompt = inference_state.text_prompt is not None
         has_geometric_prompt = (
-            inference_state["per_frame_geometric_prompt"][frame_idx] is not None
+            inference_state.per_frame_geometric_prompt[frame_idx] is not None
         )
         # run inference for the current frame
         (
@@ -376,27 +384,27 @@ class Sam3VideoInference(Sam3VideoBase):
             _,
         ) = self._det_track_one_frame(
             frame_idx=frame_idx,
-            num_frames=inference_state["num_frames"],
+            num_frames=inference_state.num_frames,
             reverse=reverse,
             input_batch=input_batch,
             geometric_prompt=(
-                inference_state["constants"]["empty_geometric_prompt"]
+                inference_state.constants["empty_geometric_prompt"]
                 if not has_geometric_prompt
-                else inference_state["per_frame_geometric_prompt"][frame_idx]
+                else inference_state.per_frame_geometric_prompt[frame_idx]
             ),
             tracker_states_local=tracker_states_local,
-            tracker_metadata_prev=inference_state["tracker_metadata"],
-            feature_cache=inference_state["feature_cache"],
-            orig_vid_height=inference_state["orig_height"],
-            orig_vid_width=inference_state["orig_width"],
-            is_image_only=inference_state["is_image_only"],
+            tracker_metadata_prev=inference_state.tracker_metadata,
+            feature_cache=inference_state.feature_cache,
+            orig_vid_height=inference_state.orig_height,
+            orig_vid_width=inference_state.orig_width,
+            is_image_only=inference_state.is_image_only,
             allow_new_detections=has_text_prompt or has_geometric_prompt,
         )
         # update inference state
-        inference_state["tracker_inference_states"] = tracker_states_local_new
-        inference_state["tracker_metadata"] = tracker_metadata_new
+        inference_state.tracker_inference_states = tracker_states_local_new
+        inference_state.tracker_metadata = tracker_metadata_new
         # use a dummy string in "previous_stages_out" to indicate this frame has outputs
-        inference_state["previous_stages_out"][frame_idx] = "_THIS_FRAME_HAS_OUTPUTS_"
+        inference_state.previous_stages_out[frame_idx] = "_THIS_FRAME_HAS_OUTPUTS_"
 
         if self.rank == 0:
             self._cache_frame_outputs(inference_state, frame_idx, obj_id_to_mask)
@@ -428,18 +436,19 @@ class Sam3VideoInference(Sam3VideoBase):
 
     def _postprocess_output(
         self,
-        inference_state,
-        out,
-        removed_obj_ids=None,
-        suppressed_obj_ids=None,
-        unconfirmed_obj_ids=None,
-    ):
+        inference_state: VideoInferenceState,
+        out: Dict[str, Any],
+        removed_obj_ids: Optional[Set[int]] = None,
+        suppressed_obj_ids: Optional[Set[int]] = None,
+        unconfirmed_obj_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
         obj_id_to_mask = out["obj_id_to_mask"]  # low res masks
         curr_obj_ids = sorted(obj_id_to_mask.keys())
-        H_video, W_video = inference_state["orig_height"], inference_state["orig_width"]
+        H_video, W_video = inference_state.orig_height, inference_state.orig_width
         if len(curr_obj_ids) == 0:
             out_obj_ids = torch.zeros(0, dtype=torch.int64)
             out_probs = torch.zeros(0, dtype=torch.float32)
+            out_tracker_probs = torch.zeros(0, dtype=torch.float32)
             out_binary_masks = torch.zeros(0, H_video, W_video, dtype=torch.bool)
             out_boxes_xywh = torch.zeros(0, 4, dtype=torch.float32)
         else:
@@ -477,9 +486,12 @@ class Sam3VideoInference(Sam3VideoBase):
 
             # slice those valid entries from the original outputs
             keep_idx = torch.nonzero(keep, as_tuple=True)[0]
-            keep_idx_gpu = keep_idx.pin_memory().to(
-                device=out_binary_masks.device, non_blocking=True
-            )
+            if out_binary_masks.device.type == "cuda":
+                keep_idx_gpu = keep_idx.pin_memory().to(
+                    device=out_binary_masks.device, non_blocking=True
+                )
+            else:
+                keep_idx_gpu = keep_idx.to(device=out_binary_masks.device)
 
             out_obj_ids = torch.index_select(out_obj_ids, 0, keep_idx)
             out_probs = torch.index_select(out_probs, 0, keep_idx)
@@ -522,13 +534,13 @@ class Sam3VideoInference(Sam3VideoBase):
 
     def _cache_frame_outputs(
         self,
-        inference_state,
-        frame_idx,
-        obj_id_to_mask,
-        suppressed_obj_ids=None,
-        removed_obj_ids=None,
-        unconfirmed_obj_ids=None,
-    ):
+        inference_state: VideoInferenceState,
+        frame_idx: int,
+        obj_id_to_mask: Dict[int, Tensor],
+        suppressed_obj_ids: Optional[Set[int]] = None,
+        removed_obj_ids: Optional[Set[int]] = None,
+        unconfirmed_obj_ids: Optional[List[int]] = None,
+    ) -> None:
         # Filter out suppressed, removed, and unconfirmed objects from the cache
         filtered_obj_id_to_mask = obj_id_to_mask.copy()
 
@@ -545,16 +557,15 @@ class Sam3VideoInference(Sam3VideoBase):
                 if obj_id in filtered_obj_id_to_mask:
                     del filtered_obj_id_to_mask[obj_id]
 
-        inference_state["cached_frame_outputs"][frame_idx] = filtered_obj_id_to_mask
+        inference_state.cached_frame_outputs[frame_idx] = filtered_obj_id_to_mask
 
     def _build_tracker_output(
-        self, inference_state, frame_idx, refined_obj_id_to_mask=None
-    ):
+        self, inference_state: VideoInferenceState, frame_idx: int, refined_obj_id_to_mask: Optional[Dict[int, Tensor]] = None
+    ) -> Dict[int, Tensor]:
         assert (
-            "cached_frame_outputs" in inference_state
-            and frame_idx in inference_state["cached_frame_outputs"]
+            frame_idx in inference_state.cached_frame_outputs
         ), "No cached outputs found. Ensure normal propagation has run first to populate the cache."
-        cached_outputs = inference_state["cached_frame_outputs"][frame_idx]
+        cached_outputs = inference_state.cached_frame_outputs[frame_idx]
 
         obj_id_to_mask = cached_outputs.copy()
 
@@ -568,7 +579,7 @@ class Sam3VideoInference(Sam3VideoBase):
 
         return obj_id_to_mask
 
-    def _compile_model(self):
+    def _compile_model(self) -> None:
         """Compile the SAM model with torch.compile for speedup."""
         is_compiled = getattr(self, "_model_is_compiled", False)
         if is_compiled or not self.compile_model:
@@ -648,7 +659,7 @@ class Sam3VideoInference(Sam3VideoBase):
 
         self._model_is_compiled = True
 
-    def _warm_up_vg_propagation(self, inference_state, start_frame_idx=0):
+    def _warm_up_vg_propagation(self, inference_state: VideoInferenceState, start_frame_idx: int = 0) -> VideoInferenceState:
         # use different tracking score thresholds for each round to simulate different number of output objects
         num_objects_list = range(self.num_obj_for_compile + 1)
         new_det_score_thresh_list = [0.3, 0.5, 0.7]
@@ -668,7 +679,7 @@ class Sam3VideoInference(Sam3VideoBase):
                 inference_state = self.add_fake_objects_to_inference_state(
                     inference_state, num_objects, frame_idx=start_frame_idx
                 )
-                inference_state["tracker_metadata"]["rank0_metadata"].update(
+                inference_state.tracker_metadata["rank0_metadata"].update(
                     {
                         "masklet_confirmation": {
                             "status": np.zeros(num_objects, dtype=np.int64),
@@ -736,8 +747,8 @@ class Sam3VideoInference(Sam3VideoBase):
         return inference_state
 
     def add_fake_objects_to_inference_state(
-        self, inference_state, num_objects, frame_idx
-    ):
+        self, inference_state: VideoInferenceState, num_objects: int, frame_idx: int
+    ) -> VideoInferenceState:
         new_det_obj_ids_local = np.arange(num_objects)
         high_res_H, high_res_W = (
             self.tracker.maskmem_backbone.mask_downsampler.interpol_size
@@ -746,22 +757,22 @@ class Sam3VideoInference(Sam3VideoBase):
             len(new_det_obj_ids_local), high_res_H, high_res_W
         ).to(self.device)
 
-        inference_state["tracker_inference_states"] = self._tracker_add_new_objects(
+        inference_state.tracker_inference_states = self._tracker_add_new_objects(
             frame_idx=frame_idx,
-            num_frames=inference_state["num_frames"],
+            num_frames=inference_state.num_frames,
             new_obj_ids=new_det_obj_ids_local,
             new_obj_masks=new_det_masks,
-            tracker_states_local=inference_state["tracker_inference_states"],
-            orig_vid_height=inference_state["orig_height"],
-            orig_vid_width=inference_state["orig_width"],
-            feature_cache=inference_state["feature_cache"],
+            tracker_states_local=inference_state.tracker_inference_states,
+            orig_vid_height=inference_state.orig_height,
+            orig_vid_width=inference_state.orig_width,
+            feature_cache=inference_state.feature_cache,
         )
 
         # Synthesize obj_id_to_mask data for cached_frame_outputs to support _build_tracker_output during warmup
         obj_id_to_mask = {}
         if num_objects > 0:
-            H_video = inference_state["orig_height"]
-            W_video = inference_state["orig_width"]
+            H_video = inference_state.orig_height
+            W_video = inference_state.orig_width
 
             video_res_masks = F.interpolate(
                 new_det_masks.unsqueeze(1),  # Add channel dimension for interpolation
@@ -772,10 +783,10 @@ class Sam3VideoInference(Sam3VideoBase):
             for i, obj_id in enumerate(new_det_obj_ids_local):
                 obj_id_to_mask[obj_id] = (video_res_masks[i] > 0.0).to(torch.bool)
         if self.rank == 0:
-            for fidx in range(inference_state["num_frames"]):
+            for fidx in range(inference_state.num_frames):
                 self._cache_frame_outputs(inference_state, fidx, obj_id_to_mask)
 
-        inference_state["tracker_metadata"].update(
+        inference_state.tracker_metadata.update(
             {
                 "obj_ids_per_gpu": [np.arange(num_objects)],
                 "obj_ids_all_gpu": np.arange(num_objects),  # Same as 1 GPU
@@ -795,8 +806,7 @@ class Sam3VideoInference(Sam3VideoBase):
         return inference_state
 
     @torch.inference_mode()
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    def warm_up_compilation(self):
+    def warm_up_compilation(self) -> None:
         """
         Warm up the model by running a dummy inference to compile the model. This is
         useful to avoid the compilation overhead in the first inference call.
@@ -804,10 +814,12 @@ class Sam3VideoInference(Sam3VideoBase):
         if not self.compile_model:
             return
         self._warm_up_complete = False
-        if self.device.type != "cuda":
-            raise RuntimeError(
-                f"The model must be on CUDA for warm-up compilation, got {self.device=}."
-            )
+        device_type = self.device.type
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=(device_type != "cpu")):
+            if self.device.type == "cpu":
+                logger.warning(
+                    f"The model is on CPU, warm-up compilation might be slow."
+                )
 
         # temporally set to single GPU temporarily for warm-up compilation
         orig_rank = self.rank
@@ -836,12 +848,12 @@ class Sam3VideoInference(Sam3VideoBase):
     @torch.inference_mode()
     def add_prompt(
         self,
-        inference_state,
-        frame_idx,
-        text_str=None,
-        boxes_xywh=None,
-        box_labels=None,
-    ):
+        inference_state: VideoInferenceState,
+        frame_idx: int,
+        text_str: Optional[str] = None,
+        boxes_xywh: Optional[Union[np.ndarray, Tensor]] = None,
+        box_labels: Optional[Union[np.ndarray, Tensor]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
         """
         Add text, point or box prompts on a single frame. This method returns the inference
         outputs only on the prompted frame.
@@ -851,7 +863,7 @@ class Sam3VideoInference(Sam3VideoBase):
         """
         logger.debug("Running add_prompt on frame %d", frame_idx)
 
-        num_frames = inference_state["num_frames"]
+        num_frames = inference_state.num_frames
         assert (
             text_str is not None or boxes_xywh is not None
         ), "at least one type of prompt (text, boxes) must be provided"
@@ -864,15 +876,15 @@ class Sam3VideoInference(Sam3VideoBase):
 
         # 1) add text prompt
         if text_str is not None and text_str != "visual":
-            inference_state["text_prompt"] = text_str
-            inference_state["input_batch"].find_text_batch[0] = text_str
+            inference_state.text_prompt = text_str
+            inference_state.input_batch.find_text_batch[0] = text_str
             text_id = self.TEXT_ID_FOR_TEXT
         else:
-            inference_state["text_prompt"] = None
-            inference_state["input_batch"].find_text_batch[0] = "<text placeholder>"
+            inference_state.text_prompt = None
+            inference_state.input_batch.find_text_batch[0] = "<text placeholder>"
             text_id = self.TEXT_ID_FOR_VISUAL
-        for t in range(inference_state["num_frames"]):
-            inference_state["input_batch"].find_inputs[t].text_ids[...] = text_id
+        for t in range(inference_state.num_frames):
+            inference_state.input_batch.find_inputs[t].text_ids[...] = text_id
 
         # 2) handle box prompt
         assert (boxes_xywh is not None) == (box_labels is not None)
@@ -889,72 +901,76 @@ class Sam3VideoInference(Sam3VideoBase):
             assert (boxes_cxcywh >= 0).all().item() and (boxes_cxcywh <= 1).all().item()
 
             new_box_input = boxes_cxcywh, box_labels
-            inference_state["per_frame_raw_box_input"][frame_idx] = new_box_input
+            inference_state.per_frame_raw_box_input[frame_idx] = new_box_input
 
             # handle the case of visual prompt (also added as an input box from the UI)
             boxes_cxcywh, box_labels, geometric_prompt = self._get_visual_prompt(
                 inference_state, frame_idx, boxes_cxcywh, box_labels
             )
 
-            inference_state["per_frame_geometric_prompt"][frame_idx] = geometric_prompt
+            inference_state.per_frame_geometric_prompt[frame_idx] = geometric_prompt
 
         out = self._run_single_frame_inference(
             inference_state, frame_idx, reverse=False
         )
         return frame_idx, self._postprocess_output(inference_state, out)
 
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    def forward(self, input: BatchedDatapoint, is_inference: bool = False):
+    def forward(self, input: BatchedDatapoint, is_inference: bool = False) -> Dict[int, Any]:
         """This method is only used for benchmark eval (not used in the demo)."""
+        device_type = self.device.type
         # set the model to single GPU for benchmark evaluation (to be compatible with trainer)
         orig_rank = self.rank
         orig_world_size = self.world_size
         self.rank = self.detector.rank = 0
         self.world_size = self.detector.world_size = 1
 
-        # get data
-        text_prompt_ids = input.find_metadatas[0].original_category_id
-        text_prompt_list = input.find_text_batch
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=(device_type != "cpu")):
+            # get data
+            text_prompt_ids = input.find_metadatas[0].original_category_id
+            text_prompt_list = input.find_text_batch
 
-        # loop over txt prompts
-        tracking_res = defaultdict(dict)  # frame_idx --> {obj_id: mask}
-        scores_labels = defaultdict(tuple)  # obj_id --> (score, text_prompt_id)
-        inference_state = self.init_state(resource_path=input.raw_images)
-        for prompt_id, prompt in zip(text_prompt_ids, text_prompt_list):
-            self.add_prompt(inference_state, frame_idx=0, text_str=prompt)
-            start_obj_id = max(scores_labels.keys(), default=-1) + 1  # prev max + 1
+            # loop over txt prompts
+            tracking_res = defaultdict(dict)  # frame_idx --> {obj_id: mask}
+            scores_labels = defaultdict(tuple)  # obj_id --> (score, text_prompt_id)
+            inference_state = self.init_state(resource_path=input.raw_images)
+            for prompt_id, prompt in zip(text_prompt_ids, text_prompt_list):
+                self.add_prompt(inference_state, frame_idx=0, text_str=prompt)
+                start_obj_id = max(scores_labels.keys(), default=-1) + 1  # prev max + 1
 
-            # propagate the prompts
-            obj_ids_this_prompt = set()
-            for frame_idx, out in self.propagate_in_video(
-                inference_state,
-                start_frame_idx=0,
-                max_frame_num_to_track=inference_state["num_frames"],
-                reverse=False,
-            ):
-                current_frame_res = tracking_res[frame_idx]
-                for obj_id, mask in zip(out["out_obj_ids"], out["out_binary_masks"]):
-                    mask_tensor = torch.tensor(mask[None], dtype=torch.bool)
-                    current_frame_res[obj_id + start_obj_id] = mask_tensor
-                obj_ids_this_prompt.update(current_frame_res.keys())
+                # propagate the prompts
+                obj_ids_this_prompt = set()
+                for frame_idx, out in self.propagate_in_video(
+                    inference_state,
+                    start_frame_idx=0,
+                    max_frame_num_to_track=inference_state.num_frames,
+                    reverse=False,
+                ):
+                    current_frame_res = tracking_res[frame_idx]
+                    for obj_id, mask in zip(out["out_obj_ids"], out["out_binary_masks"]):
+                        mask_tensor = torch.tensor(mask[None], dtype=torch.bool)
+                        current_frame_res[obj_id + start_obj_id] = mask_tensor
+                    obj_ids_this_prompt.update(current_frame_res.keys())
 
-            obj_id_to_score = inference_state["tracker_metadata"]["obj_id_to_score"]
-            for obj_id, score in obj_id_to_score.items():
-                if obj_id + start_obj_id in obj_ids_this_prompt:
-                    score_tensor = torch.tensor(score, dtype=torch.float32)
-                    scores_labels[obj_id + start_obj_id] = (score_tensor, prompt_id)
+                obj_id_to_score = inference_state.tracker_metadata["obj_id_to_score"]
+                for obj_id, score in obj_id_to_score.items():
+                    if obj_id + start_obj_id in obj_ids_this_prompt:
+                        score_tensor = torch.tensor(score, dtype=torch.float32)
+                        scores_labels[obj_id + start_obj_id] = (score_tensor, prompt_id)
 
-            self.reset_state(inference_state)
+                self.reset_state(inference_state)
 
-        video_id = input.find_metadatas[0].original_image_id[0].cpu().item()
-        preds = self.prep_for_evaluator(input.raw_images, tracking_res, scores_labels)
+            video_id = input.find_metadatas[0].original_image_id[0].cpu().item()
+            preds = self.prep_for_evaluator(input.raw_images, tracking_res, scores_labels)
 
         # revert the model to the original GPU and rank
         self.rank = self.detector.rank = orig_rank
         self.world_size = self.detector.world_size = orig_world_size
         return {video_id: preds}
 
-    def back_convert(self, targets):
+    def back_convert(self, targets: Any) -> Any:
+        # Needed for retraining compatibility with trainer
+        return targets
+
         # Needed for retraining compatibility with trainer
         return targets
 
@@ -962,11 +978,11 @@ class Sam3VideoInference(Sam3VideoBase):
 class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
     def __init__(
         self,
-        use_prev_mem_frame=False,
-        use_stateless_refinement=False,
-        refinement_detector_cond_frame_removal_window=16,
-        **kwargs,
-    ):
+        use_prev_mem_frame: bool = False,
+        use_stateless_refinement: bool = False,
+        refinement_detector_cond_frame_removal_window: int = 16,
+        **kwargs: Any,
+    ) -> None:
         """
         use_prev_mem_frame: bool, whether to condition on previous memory frames for adding points
         use_stateless_refinement: bool, whether to enable stateless refinement behavior
@@ -981,22 +997,22 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             refinement_detector_cond_frame_removal_window
         )
 
-    def _init_new_tracker_state(self, inference_state):
+    def _init_new_tracker_state(self, inference_state: VideoInferenceState) -> TrackerInferenceState:
         return self.tracker.init_state(
-            cached_features=inference_state["feature_cache"],
-            video_height=inference_state["orig_height"],
-            video_width=inference_state["orig_width"],
-            num_frames=inference_state["num_frames"],
+            cached_features=inference_state.feature_cache,
+            video_height=inference_state.orig_height,
+            video_width=inference_state.orig_width,
+            num_frames=inference_state.num_frames,
         )
 
     @torch.inference_mode()
     def propagate_in_video(
         self,
-        inference_state,
-        start_frame_idx=None,
-        max_frame_num_to_track=None,
-        reverse=False,
-    ):
+        inference_state: VideoInferenceState,
+        start_frame_idx: Optional[int] = None,
+        max_frame_num_to_track: Optional[int] = None,
+        reverse: bool = False,
+    ) -> Generator[Tuple[int, Optional[Dict[str, Any]]], None, None]:
         # step 1: check which type of propagation to run, should be the same for all GPUs.
         propagation_type, obj_ids = self.parse_action_history_for_propagation(
             inference_state
@@ -1033,13 +1049,13 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             reverse=reverse,
         )
 
-        tracker_metadata = inference_state["tracker_metadata"]
+        tracker_metadata = inference_state.tracker_metadata
 
         # if fetch just return from output
         if propagation_type == "propagation_fetch":
             for frame_idx in tqdm(processing_order):
                 if self.rank == 0:
-                    obj_id_to_mask = inference_state["cached_frame_outputs"].get(
+                    obj_id_to_mask = inference_state.cached_frame_outputs.get(
                         frame_idx, {}
                     )
                     # post processing - remove suppressed obj_ids
@@ -1186,8 +1202,12 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                     yield frame_idx, None
 
     def add_action_history(
-        self, inference_state, action_type, frame_idx=None, obj_ids=None
-    ):
+        self,
+        inference_state: VideoInferenceState,
+        action_type: str,
+        frame_idx: Optional[int] = None,
+        obj_ids: Optional[List[int]] = None,
+    ) -> None:
         """
         action_history is used to automatically decide what to do during propagation.
         action_type: one of ["add", "remove", "refine"] + ["propagation_full", "propagation_partial", "propagation_fetch"]
@@ -1206,17 +1226,17 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             "frame_idx": frame_idx,
             "obj_ids": obj_ids,
         }
-        inference_state["action_history"].append(action)
+        inference_state.action_history.append(action)
 
-    def _has_object_been_refined(self, inference_state, obj_id):
-        action_history = inference_state["action_history"]
+    def _has_object_been_refined(self, inference_state: VideoInferenceState, obj_id: int) -> bool:
+        action_history = inference_state.action_history
         for action in action_history:
             if action["type"] in ["add", "refine"] and action.get("obj_ids"):
                 if obj_id in action["obj_ids"]:
                     return True
         return False
 
-    def parse_action_history_for_propagation(self, inference_state):
+    def parse_action_history_for_propagation(self, inference_state: VideoInferenceState) -> Tuple[str, Optional[List[int]]]:
         """
         Parse the actions in history before the last propagation and prepare for the next propagation.
         We support multiple actions (add/remove/refine) between two propagations. If we had an action
@@ -1230,7 +1250,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                 - "propagation_fetch": fetch existing VG predictions without running any propagation
             obj_ids: list of object ids to run Tracker propagation on if propagation_type is "propagation_partial".
         """
-        action_history = inference_state["action_history"]
+        action_history = inference_state.action_history
         if len(action_history) == 0:
             # we run propagation for the first time
             return "propagation_full", None
@@ -1251,7 +1271,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                     in ["propagation_partial", "propagation_full"]
                 ) or action_history[-1]["frame_idx"] in [
                     0,
-                    inference_state["num_frames"] - 1,
+                    inference_state.num_frames - 1,
                 ]:
                     # we have run both forward and backward partial/full propagation
                     return "propagation_fetch", None
@@ -1274,7 +1294,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         )
         return propagation_type, obj_ids
 
-    def remove_object(self, inference_state, obj_id, is_user_action=False):
+    def remove_object(self, inference_state: VideoInferenceState, obj_id: int, is_user_action: bool = False) -> None:
         """
         We try to remove object from tracker states on every GPU, it will do nothing
         for states without this object.
@@ -1282,7 +1302,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         obj_rank = self._get_gpu_id_by_obj_id(inference_state, obj_id)
         assert obj_rank is not None, f"Object {obj_id} not found in any GPU."
 
-        tracker_states_local = inference_state["tracker_inference_states"]
+        tracker_states_local = inference_state.tracker_inference_states
         if self.rank == obj_rank:
             self._tracker_remove_object(tracker_states_local, obj_id)
 
@@ -1292,7 +1312,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             )
 
         # update metadata
-        tracker_metadata = inference_state["tracker_metadata"]
+        tracker_metadata = inference_state.tracker_metadata
         _obj_ids = tracker_metadata["obj_ids_per_gpu"][obj_rank]
         tracker_metadata["obj_ids_per_gpu"][obj_rank] = _obj_ids[_obj_ids != obj_id]
         tracker_metadata["num_obj_per_gpu"][obj_rank] = len(
@@ -1306,22 +1326,22 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
 
         # Clean up cached frame outputs to remove references to the deleted object
         if "cached_frame_outputs" in inference_state:
-            for frame_idx in inference_state["cached_frame_outputs"]:
-                frame_cache = inference_state["cached_frame_outputs"][frame_idx]
+            for frame_idx in inference_state.cached_frame_outputs:
+                frame_cache = inference_state.cached_frame_outputs[frame_idx]
                 if obj_id in frame_cache:
                     del frame_cache[obj_id]
 
-    def _get_gpu_id_by_obj_id(self, inference_state, obj_id):
+    def _get_gpu_id_by_obj_id(self, inference_state: VideoInferenceState, obj_id: int) -> Optional[int]:
         """
         Locate GPU ID for a given object.
         """
-        obj_ids_per_gpu = inference_state["tracker_metadata"]["obj_ids_per_gpu"]
+        obj_ids_per_gpu = inference_state.tracker_metadata["obj_ids_per_gpu"]
         for rank, obj_ids in enumerate(obj_ids_per_gpu):
             if obj_id in obj_ids:
                 return rank
         return None  # object not found in any GPU
 
-    def _get_tracker_inference_states_by_obj_ids(self, inference_state, obj_ids):
+    def _get_tracker_inference_states_by_obj_ids(self, inference_state: VideoInferenceState, obj_ids: List[int]) -> List[TrackerInferenceState]:
         """
         Get the Tracker inference states that contain the given object ids.
         This is used to run partial Tracker propagation on a single object/bucket.
@@ -1329,19 +1349,19 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         """
         states = [
             state
-            for state in inference_state["tracker_inference_states"]
-            if set(obj_ids) & set(state["obj_ids"])
+            for state in inference_state.tracker_inference_states
+            if set(obj_ids) & set(state.obj_ids)
         ]
         return states
 
-    def _prepare_backbone_feats(self, inference_state, frame_idx, reverse):
-        input_batch = inference_state["input_batch"]
-        feature_cache = inference_state["feature_cache"]
-        num_frames = inference_state["num_frames"]
+    def _prepare_backbone_feats(self, inference_state: VideoInferenceState, frame_idx: int, reverse: bool) -> None:
+        input_batch = inference_state.input_batch
+        feature_cache = inference_state.feature_cache
+        num_frames = inference_state.num_frames
         geometric_prompt = (
-            inference_state["constants"]["empty_geometric_prompt"]
-            if inference_state["per_frame_geometric_prompt"][frame_idx] is None
-            else inference_state["per_frame_geometric_prompt"][frame_idx]
+            inference_state.constants["empty_geometric_prompt"]
+            if inference_state.per_frame_geometric_prompt[frame_idx] is None
+            else inference_state.per_frame_geometric_prompt[frame_idx]
         )
         _ = self.run_backbone_and_detection(
             frame_idx=frame_idx,
@@ -1356,16 +1376,16 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
     @torch.inference_mode()
     def add_prompt(
         self,
-        inference_state,
-        frame_idx,
-        text_str=None,
-        boxes_xywh=None,
-        box_labels=None,
-        points=None,
-        point_labels=None,
-        obj_id=None,
-        rel_coordinates=True,
-    ):
+        inference_state: VideoInferenceState,
+        frame_idx: int,
+        text_str: Optional[str] = None,
+        boxes_xywh: Optional[Union[np.ndarray, Tensor]] = None,
+        box_labels: Optional[Union[np.ndarray, Tensor]] = None,
+        points: Optional[Union[np.ndarray, Tensor]] = None,
+        point_labels: Optional[Union[np.ndarray, Tensor]] = None,
+        obj_id: Optional[int] = None,
+        rel_coordinates: bool = True,
+    ) -> Tuple[int, Dict[str, Any]]:
         if points is not None:
             # Tracker instance prompts
             assert (
@@ -1396,14 +1416,14 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
     @torch.inference_mode()
     def add_tracker_new_points(
         self,
-        inference_state,
-        frame_idx,
-        obj_id,
-        points,
-        labels,
-        rel_coordinates=True,
-        use_prev_mem_frame=False,
-    ):
+        inference_state: VideoInferenceState,
+        frame_idx: int,
+        obj_id: int,
+        points: Union[np.ndarray, Tensor],
+        labels: Union[np.ndarray, Tensor],
+        rel_coordinates: bool = True,
+        use_prev_mem_frame: bool = False,
+    ) -> Tuple[int, List[int], Tensor, Tensor]:
         """Add a new point prompt to Tracker. Suppporting instance refinement to existing
         objects by passing existing obj_id or adding a new object by passing a new obj_id.
         use_prev_mem_frame=False to disable cross attention to previous memory frames.
@@ -1411,7 +1431,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         these masks not refined or not added by the current user points.
         """
         assert obj_id is not None, "obj_id must be provided to add new points"
-        tracker_metadata = inference_state["tracker_metadata"]
+        tracker_metadata = inference_state.tracker_metadata
         if tracker_metadata == {}:
             # initialize masklet metadata if it's uninitialized (empty dict)
             tracker_metadata.update(self._initialize_metadata())
@@ -1444,8 +1464,8 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                 )
                 obj_ids = []
                 H_low_res = W_low_res = self.tracker.low_res_mask_size
-                H_video_res = inference_state["orig_height"]
-                W_video_res = inference_state["orig_width"]
+                H_video_res = inference_state.orig_height
+                W_video_res = inference_state.orig_width
                 low_res_masks = torch.zeros(0, 1, H_low_res, W_low_res)
                 video_res_masks = torch.zeros(0, 1, H_video_res, W_video_res)
                 return frame_idx, obj_ids, low_res_masks, video_res_masks
@@ -1460,7 +1480,7 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
             if self.rank == obj_rank:
                 # for batched inference, we create a new inference state
                 tracker_state = self._init_new_tracker_state(inference_state)
-                inference_state["tracker_inference_states"].append(tracker_state)
+                inference_state.tracker_inference_states.append(tracker_state)
 
             # update metadata
             tracker_metadata["obj_ids_per_gpu"][obj_rank] = np.concatenate(
@@ -1606,9 +1626,9 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         else:
             return frame_idx, None  # no output on other GPUs
 
-    def _gather_obj_id_to_mask_across_gpus(self, inference_state, obj_id_to_mask_local):
+    def _gather_obj_id_to_mask_across_gpus(self, inference_state: VideoInferenceState, obj_id_to_mask_local: Dict[int, Tensor]) -> Tensor:
         """Gather obj_id_to_mask from all GPUs. Optionally resize the masks to the video resolution."""
-        tracker_metadata = inference_state["tracker_metadata"]
+        tracker_metadata = inference_state.tracker_metadata
 
         # concatenate the output masklets from all local inference states
         H_mask = W_mask = self.tracker.low_res_mask_size
@@ -1659,8 +1679,8 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         low_res_mask_3d = low_res_mask.unsqueeze(0).unsqueeze(0)
 
         # Get video dimensions
-        H_video = inference_state["orig_height"]
-        W_video = inference_state["orig_width"]
+        H_video = inference_state.orig_height
+        W_video = inference_state.orig_width
 
         video_res_mask = F.interpolate(
             low_res_mask_3d.float(),

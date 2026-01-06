@@ -379,7 +379,7 @@ def fill_holes_in_mask_scores(mask, max_area, fill_holes=True, remove_sprinkles=
     Otherwise, it will fallback to a slightly slower triton implementation, or skimage if the tensor is on cpu
     """
 
-    if max_area <= 0:
+    if max_area <= 0 or mask.numel() == 0:
         return mask  # nothing to fill in this case
 
     if fill_holes:

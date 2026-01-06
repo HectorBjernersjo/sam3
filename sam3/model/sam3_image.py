@@ -2,12 +2,20 @@
 
 import os
 from copy import deepcopy
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.vl_combiner import SAM3VLBackbone
+    from sam3.model.model_misc import TransformerWrapper, DotProductScoring
+    from sam3.model.geometry_encoders import SequenceGeometryEncoder
+    from sam3.model.maskformer_segmentation import UniversalSegmentationHead
+    from sam3.model.sam1_task_predictor import SAM3InteractiveImagePredictor
 
 import numpy as np
 import torch
 
 from sam3.model.model_misc import SAM3Output
+from sam3.model.inference_state import ImageInferenceState
 
 from sam3.model.sam1_task_predictor import SAM3InteractiveImagePredictor
 from sam3.model.vl_combiner import SAM3VLBackbone
@@ -34,6 +42,13 @@ def _update_out(out, out_name, out_value, auxiliary=True, update_aux=True):
 
 
 class Sam3Image(torch.nn.Module):
+    backbone: "SAM3VLBackbone"
+    transformer: "TransformerWrapper"
+    geometry_encoder: "SequenceGeometryEncoder"
+    segmentation_head: Optional["UniversalSegmentationHead"]
+    dot_prod_scoring: Optional["DotProductScoring"]
+    inst_interactive_predictor: Optional["SAM3InteractiveImagePredictor"]
+
     TEXT_ID_FOR_TEXT = 0
     TEXT_ID_FOR_VISUAL = 1
     TEXT_ID_FOR_GEOMETRIC = 2
@@ -213,12 +228,12 @@ class Sam3Image(torch.nn.Module):
 
     def _run_encoder(
         self,
-        backbone_out,
-        find_input,
-        prompt,
-        prompt_mask,
-        encoder_extra_kwargs: Optional[Dict] = None,
-    ):
+        backbone_out: dict[str, Any],
+        find_input: Any,
+        prompt: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        encoder_extra_kwargs: dict | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], tuple]:
         feat_tuple = self._get_img_feats(backbone_out, find_input.img_ids)
         backbone_out, img_feats, img_pos_embeds, vis_feat_sizes = feat_tuple
 
@@ -598,14 +613,14 @@ class Sam3Image(torch.nn.Module):
 
     def predict_inst(
         self,
-        inference_state,
+        inference_state: ImageInferenceState,
         **kwargs,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         orig_h, orig_w = (
-            inference_state["original_height"],
-            inference_state["original_width"],
+            inference_state.original_height,
+            inference_state.original_width,
         )
-        backbone_out = inference_state["backbone_out"]["sam2_backbone_out"]
+        backbone_out = inference_state.backbone_out["sam2_backbone_out"]
         (
             _,
             vision_feats,
@@ -637,11 +652,11 @@ class Sam3Image(torch.nn.Module):
 
     def predict_inst_batch(
         self,
-        inference_state,
+        inference_state: ImageInferenceState,
         *args,
         **kwargs,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
-        backbone_out = inference_state["backbone_out"]["sam2_backbone_out"]
+        backbone_out = inference_state.backbone_out["sam2_backbone_out"]
         (
             _,
             vision_feats,
@@ -656,8 +671,8 @@ class Sam3Image(torch.nn.Module):
         )
         batch_size = vision_feats[-1].shape[1]
         orig_heights, orig_widths = (
-            inference_state["original_heights"],
-            inference_state["original_widths"],
+            inference_state.original_heights,
+            inference_state.original_widths,
         )
         assert (
             batch_size == len(orig_heights) == len(orig_widths)
@@ -836,10 +851,14 @@ class Sam3ImageOnVideoMultiGPU(Sam3Image):
             assert len(feats["backbone_fpn"]) == 3  # SAM2 backbone always have 3 levels
             # cast the SAM2 backbone features to bfloat16 for all-gather (this is usually
             # a no-op, SAM2 backbone features are likely already in bfloat16 due to AMP)
-            backbone_fpn_bf16 = [x.to(torch.bfloat16) for x in feats["backbone_fpn"]]
-            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn_bf16[0])
-            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn_bf16[1])
-            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn_bf16[2])
+            # but on CPU we keep the original dtype to avoid type mismatch
+            if self.device.type == "cuda":
+                backbone_fpn_to_gather = [x.to(torch.bfloat16) for x in feats["backbone_fpn"]]
+            else:
+                backbone_fpn_to_gather = feats["backbone_fpn"]
+            fpn0, fpn_handle0 = self._gather_tensor(backbone_fpn_to_gather[0])
+            fpn1, fpn_handle1 = self._gather_tensor(backbone_fpn_to_gather[1])
+            fpn2, fpn_handle2 = self._gather_tensor(backbone_fpn_to_gather[2])
             # vision_pos_enc is the same on all frames, so no need to all-gather them
             vision_pos_enc = feats["vision_pos_enc"]
 

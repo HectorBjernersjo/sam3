@@ -27,22 +27,22 @@ def sam3_inference(processor, image_path, text_prompt):
     # format and assemble outputs
     pred_boxes_xyxy = torch.stack(
         [
-            inference_state["boxes"][:, 0] / orig_img_w,
-            inference_state["boxes"][:, 1] / orig_img_h,
-            inference_state["boxes"][:, 2] / orig_img_w,
-            inference_state["boxes"][:, 3] / orig_img_h,
+            inference_state.boxes[:, 0] / orig_img_w,
+            inference_state.boxes[:, 1] / orig_img_h,
+            inference_state.boxes[:, 2] / orig_img_w,
+            inference_state.boxes[:, 3] / orig_img_h,
         ],
         dim=-1,
     )  # normalized in range [0, 1]
     pred_boxes_xywh = box_xyxy_to_xywh(pred_boxes_xyxy).tolist()
-    pred_masks = rle_encode(inference_state["masks"].squeeze(1))
+    pred_masks = rle_encode(inference_state.masks.squeeze(1))
     pred_masks = [m["counts"] for m in pred_masks]
     outputs = {
         "orig_img_h": orig_img_h,
         "orig_img_w": orig_img_w,
         "pred_boxes": pred_boxes_xywh,
         "pred_masks": pred_masks,
-        "pred_scores": inference_state["scores"].tolist(),
+        "pred_scores": inference_state.scores.tolist(),
     }
     return outputs
 

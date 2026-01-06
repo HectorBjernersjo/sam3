@@ -7,7 +7,11 @@ import os
 from collections import defaultdict
 from copy import deepcopy
 from enum import Enum
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple, Optional, Union, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.sam3_image import Sam3ImageOnVideoMultiGPU
+    from sam3.model.sam3_tracking_predictor import Sam3TrackerPredictor
 
 import numpy as np
 import numpy.typing as npt
@@ -19,6 +23,7 @@ from sam3 import perflib
 from sam3.logger import get_logger
 from sam3.model.box_ops import fast_diag_box_iou
 from sam3.model.data_misc import BatchedDatapoint
+from sam3.model.inference_state import VideoInferenceState, TrackerInferenceState
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores, mask_to_box
 from sam3.perflib.masks_ops import mask_iou
 from sam3.train.masks_ops import rle_encode
@@ -33,52 +38,55 @@ class MaskletConfirmationStatus(Enum):
 
 
 class Sam3VideoBase(nn.Module):
+    detector: "Sam3ImageOnVideoMultiGPU"
+    tracker: "Sam3TrackerPredictor"
+
     def __init__(
         self,
         detector: nn.Module,
         tracker: nn.Module,
         # prob threshold for detection outputs -- only keep detections above this threshold
         # enters NMS and det-to-track matching
-        score_threshold_detection=0.5,
+        score_threshold_detection: float = 0.5,
         # IoU threshold for detection NMS
-        det_nms_thresh=0.0,
+        det_nms_thresh: float = 0.0,
         # IoU threshold for det-to-track matching -- a detection is considered "matched" to a tracklet it
         # overlaps with a tracklet above this threshold -- it is often a loose threshold like 0.1
-        assoc_iou_thresh=0.5,
+        assoc_iou_thresh: float = 0.5,
         # IoU threshold for det-to-track matching, which is used to determine whether a masklet is "unmatched"
         # by any detections -- it is often a stricter threshold like 0.5
-        trk_assoc_iou_thresh=0.5,
+        trk_assoc_iou_thresh: float = 0.5,
         # prob threshold for a detection to be added as a new object
-        new_det_thresh=0.0,
+        new_det_thresh: float = 0.0,
         # hotstart parameters: we hold off the outputs for `hotstart_delay` frames and
         # 1) remove those tracklets unmatched by any detections based on `hotstart_unmatch_thresh`
         # 2) remove those tracklets overlapping with one another based on `hotstart_dup_thresh`
-        hotstart_delay=0,
-        hotstart_unmatch_thresh=3,
-        hotstart_dup_thresh=3,
+        hotstart_delay: int = 0,
+        hotstart_unmatch_thresh: int = 3,
+        hotstart_dup_thresh: int = 3,
         # Whether to suppress masks only within hotstart. If False, we can suppress masks even if they start before hotstart period.
-        suppress_unmatched_only_within_hotstart=True,
-        init_trk_keep_alive=0,
-        max_trk_keep_alive=8,
-        min_trk_keep_alive=-4,
+        suppress_unmatched_only_within_hotstart: bool = True,
+        init_trk_keep_alive: int = 0,
+        max_trk_keep_alive: int = 8,
+        min_trk_keep_alive: int = -4,
         # Threshold for suppressing overlapping objects based on recent occlusion
-        suppress_overlapping_based_on_recent_occlusion_threshold=0.0,
-        decrease_trk_keep_alive_for_empty_masklets=False,
-        o2o_matching_masklets_enable=False,  # Enable hungarian matching to match existing masklets
-        suppress_det_close_to_boundary=False,
-        fill_hole_area=16,
+        suppress_overlapping_based_on_recent_occlusion_threshold: float = 0.0,
+        decrease_trk_keep_alive_for_empty_masklets: bool = False,
+        o2o_matching_masklets_enable: bool = False,  # Enable hungarian matching to match existing masklets
+        suppress_det_close_to_boundary: bool = False,
+        fill_hole_area: int = 16,
         # The maximum number of objects (masklets) to track across all GPUs (for no limit, set it to -1)
-        max_num_objects=-1,
-        recondition_every_nth_frame=-1,
+        max_num_objects: int = -1,
+        recondition_every_nth_frame: int = -1,
         # masket confirmation status (to suppress unconfirmed masklets)
-        masklet_confirmation_enable=False,
+        masklet_confirmation_enable: bool = False,
         # a masklet is confirmed after being consecutively detected and matched for
         # `masklet_confirmation_consecutive_det_thresh`
-        masklet_confirmation_consecutive_det_thresh=3,
+        masklet_confirmation_consecutive_det_thresh: int = 3,
         # bbox heuristic parameters
-        reconstruction_bbox_iou_thresh=0.0,
-        reconstruction_bbox_det_score=0.0,
-    ):
+        reconstruction_bbox_iou_thresh: float = 0.0,
+        reconstruction_bbox_det_score: float = 0.0,
+    ) -> None:
         super().__init__()
         self.detector = detector
         self.tracker = tracker
@@ -133,17 +141,19 @@ class Sam3VideoBase(nn.Module):
         self.reconstruction_bbox_det_score = reconstruction_bbox_det_score
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         self._device = getattr(self, "_device", None) or next(self.parameters()).device
         return self._device
 
-    def _init_dist_pg_cpu(self):
+    def _init_dist_pg_cpu(self) -> None:
+        if self.world_size == 1:
+            return
         # a short 3-min timeout to quickly detect any synchronization failures
         timeout_sec = int(os.getenv("SAM3_COLLECTIVE_OP_TIMEOUT_SEC", "180"))
         timeout = datetime.timedelta(seconds=timeout_sec)
         self._dist_pg_cpu = dist.new_group(backend="gloo", timeout=timeout)
 
-    def broadcast_python_obj_cpu(self, python_obj_list, src):
+    def broadcast_python_obj_cpu(self, python_obj_list: List[Any], src: int) -> None:
         if self._dist_pg_cpu is None:
             self._init_dist_pg_cpu()
         dist.broadcast_object_list(python_obj_list, src=src, group=self._dist_pg_cpu)
@@ -155,14 +165,21 @@ class Sam3VideoBase(nn.Module):
         reverse: bool,
         input_batch: BatchedDatapoint,
         geometric_prompt: Any,
-        tracker_states_local: List[Any],
+        tracker_states_local: List[TrackerInferenceState],
         tracker_metadata_prev: Dict[str, Any],
-        feature_cache: Dict,
+        feature_cache: Dict[str, Any],
         orig_vid_height: int,
         orig_vid_width: int,
         is_image_only: bool = False,
         allow_new_detections: bool = True,
-    ):
+    ) -> Tuple[
+        Dict[int, Tensor],
+        Dict[int, float],
+        List[TrackerInferenceState],
+        Dict[str, Any],
+        Dict[str, Any],
+        Tensor,
+    ]:
         """
         This function handles one-step inference for the DenseTracking model in an SPMD manner.
         At a high-level, all GPUs execute the same function calls as if it's done on a single GPU,
@@ -290,7 +307,7 @@ class Sam3VideoBase(nn.Module):
             tracker_obj_scores_global,  # a dict: obj_id --> tracker frame-level scores
         )
 
-    def _suppress_detections_close_to_boundary(self, boxes, margin=0.025):
+    def _suppress_detections_close_to_boundary(self, boxes: Tensor, margin: float = 0.025) -> Tensor:
         """
         Suppress detections too close to image edges (for normalized boxes).
 
@@ -315,10 +332,10 @@ class Sam3VideoBase(nn.Module):
         num_frames: int,
         input_batch: BatchedDatapoint,
         geometric_prompt: Any,
-        feature_cache: Dict,
+        feature_cache: Dict[str, Any],
         reverse: bool,
         allow_new_detections: bool,
-    ):
+    ) -> Dict[str, Tensor]:
         # Step 1: if text feature is not cached in `feature_cache`, compute and cache it
         text_batch_key = tuple(input_batch.find_text_batch)
         if "text" not in feature_cache or text_batch_key not in feature_cache["text"]:
@@ -403,9 +420,9 @@ class Sam3VideoBase(nn.Module):
         frame_idx: int,
         num_frames: int,
         reverse: bool,
-        tracker_states_local: List[Any],
-        tracker_metadata_prev: Dict[str, npt.NDArray],
-    ):
+        tracker_states_local: List[TrackerInferenceState],
+        tracker_metadata_prev: Dict[str, Any],
+    ) -> Tuple[Tensor, Tensor]:
         # Step 1: propagate the local SAM2 states to get the current frame's prediction
         # `low_res_masks_local` of the existing masklets on this GPU
         # - obj_ids_local: List[int] -- list of object IDs
@@ -452,13 +469,13 @@ class Sam3VideoBase(nn.Module):
 
     def _recondition_masklets(
         self,
-        frame_idx,
+        frame_idx: int,
         det_out: Dict[str, Tensor],
-        trk_id_to_max_iou_high_conf_det: List[int],
-        tracker_states_local: List[Any],
-        tracker_metadata: Dict[str, npt.NDArray],
+        trk_id_to_max_iou_high_conf_det: Dict[int, int],
+        tracker_states_local: List[TrackerInferenceState],
+        tracker_metadata: Dict[str, Any],
         tracker_obj_scores_global: Tensor,
-    ):
+    ) -> List[TrackerInferenceState]:
         # Recondition the masklets based on the new detections
         for trk_obj_id, det_idx in trk_id_to_max_iou_high_conf_det.items():
             new_mask = det_out["mask"][det_idx : det_idx + 1]
@@ -480,13 +497,13 @@ class Sam3VideoBase(nn.Module):
             obj_score = tracker_obj_scores_global[obj_idx]
             for state_idx, inference_state in enumerate(tracker_states_local):
                 if (
-                    trk_obj_id in inference_state["obj_ids"]
+                    trk_obj_id in inference_state.obj_ids
                     # NOTE: Goal of this condition is to avoid reconditioning masks that are occluded/low qualiy.
                     # Unfortunately, these can get reconditioned anyway due to batching. We should consider removing these heuristics.
                     and obj_score > HIGH_CONF_THRESH
                 ):
                     logger.debug(
-                        f"Adding new mask for track {trk_obj_id} at frame {frame_idx}. Objects {inference_state['obj_ids']} are all reconditioned."
+                        f"Adding new mask for track {trk_obj_id} at frame {frame_idx}. Objects {inference_state.obj_ids} are all reconditioned."
                     )
                     self.tracker.add_new_mask(
                         inference_state=inference_state,
@@ -510,10 +527,10 @@ class Sam3VideoBase(nn.Module):
         det_out: Dict[str, Tensor],
         tracker_low_res_masks_global: Tensor,
         tracker_obj_scores_global: Tensor,
-        tracker_metadata_prev: Dict[str, npt.NDArray],
-        tracker_states_local: List[Any],
+        tracker_metadata_prev: Dict[str, Any],
+        tracker_states_local: List[TrackerInferenceState],
         is_image_only: bool = False,
-    ):
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         # initialize new metadata from previous metadata (its values will be updated later)
         tracker_metadata_new = {
             "obj_ids_per_gpu": deepcopy(tracker_metadata_prev["obj_ids_per_gpu"]),
@@ -824,7 +841,7 @@ class Sam3VideoBase(nn.Module):
         tracker_metadata_new: Dict[str, Any],
         obj_ids_newly_removed: Set[int],
         reverse: bool = False,
-    ):
+    ) -> Tensor:
         """
         Suppress overlapping masks based on the most recent occlusion information. If an object is removed by hotstart, we always suppress it if it overlaps with any other object.
         Args:
@@ -895,12 +912,12 @@ class Sam3VideoBase(nn.Module):
         num_frames: int,
         reverse: bool,
         det_out: Dict[str, Tensor],
-        tracker_states_local: List[Any],
-        tracker_update_plan: Dict[str, npt.NDArray],
+        tracker_states_local: List[TrackerInferenceState],
+        tracker_update_plan: Dict[str, Any],
         orig_vid_height: int,
         orig_vid_width: int,
-        feature_cache: Dict,
-    ):
+        feature_cache: Dict[str, Any],
+    ) -> List[TrackerInferenceState]:
         # initialize tracking scores with detection scores
         new_det_fa_inds: npt.NDArray = tracker_update_plan["new_det_fa_inds"]
         new_det_obj_ids: npt.NDArray = tracker_update_plan["new_det_obj_ids"]
@@ -940,13 +957,13 @@ class Sam3VideoBase(nn.Module):
         det_out: Dict[str, Tensor],
         tracker_low_res_masks_global: Tensor,
         tracker_obj_scores_global: Tensor,
-        tracker_metadata_prev: Dict[str, npt.NDArray],
-        tracker_update_plan: Dict[str, npt.NDArray],
+        tracker_metadata_prev: Dict[str, Any],
+        tracker_update_plan: Dict[str, Any],
         orig_vid_height: int,
         orig_vid_width: int,
-        reconditioned_obj_ids: set = None,
-        det_to_matched_trk_obj_ids: dict = None,
-    ):
+        reconditioned_obj_ids: Optional[Set[int]] = None,
+        det_to_matched_trk_obj_ids: Optional[Dict[int, npt.NDArray]] = None,
+    ) -> Dict[int, Tensor]:
         new_det_fa_inds: npt.NDArray = tracker_update_plan["new_det_fa_inds"]
         new_det_obj_ids: npt.NDArray = tracker_update_plan["new_det_obj_ids"]
         obj_id_to_mask = {}  # obj_id --> output mask tensor
@@ -1015,11 +1032,11 @@ class Sam3VideoBase(nn.Module):
     def _get_objects_to_suppress_based_on_most_recently_occluded(
         self,
         binary_low_res_masks: Tensor,
-        last_occluded: List[int],
-        obj_ids: List[int],
-        frame_idx: int = None,
+        last_occluded: Tensor,
+        obj_ids: npt.NDArray,
+        frame_idx: Optional[int] = None,
         reverse: bool = False,
-    ):
+    ) -> Tensor:
         # Suppress overlapping masks for objects that were most recently occluded
         assert (
             binary_low_res_masks.dtype == torch.bool
@@ -1096,12 +1113,12 @@ class Sam3VideoBase(nn.Module):
 
     def _propogate_tracker_one_frame_local_gpu(
         self,
-        inference_states: List[Any],
+        inference_states: List[TrackerInferenceState],
         frame_idx: int,
         reverse: bool,
         # by default, we disable memory encoding until we gather all outputs
         run_mem_encoder: bool = False,
-    ):
+    ) -> Tuple[List[int], Tensor, Tensor]:
         """
         inference_states: List of inference states, each state corresponds to a different set of objects.
         """
@@ -1109,7 +1126,7 @@ class Sam3VideoBase(nn.Module):
         low_res_masks_list = []
         obj_scores_list = []
         for inference_state in inference_states:
-            if len(inference_state["obj_ids"]) == 0:
+            if len(inference_state.obj_ids) == 0:
                 continue  # skip propagation on empty inference states
 
             # propagate one frame
@@ -1163,7 +1180,7 @@ class Sam3VideoBase(nn.Module):
         det_scores_np: npt.NDArray,
         trk_masks: Tensor,
         trk_obj_ids: npt.NDArray,
-    ):
+    ) -> Tuple[npt.NDArray, npt.NDArray, Dict[int, npt.NDArray], Dict[int, int], npt.NDArray]:
         """
         Match detections on the current frame with the existing masklets.
 
@@ -1295,7 +1312,7 @@ class Sam3VideoBase(nn.Module):
             empty_trk_obj_ids,
         )
 
-    def _assign_new_det_to_gpus(self, new_det_num, prev_workload_per_gpu):
+    def _assign_new_det_to_gpus(self, new_det_num: int, prev_workload_per_gpu: npt.NDArray) -> npt.NDArray:
         """Distribute the new objects to the GPUs with the least workload."""
         workload_per_gpu: npt.NDArray = prev_workload_per_gpu.copy()
         new_det_gpu_ids = np.zeros(new_det_num, np.int64)
@@ -1436,11 +1453,11 @@ class Sam3VideoBase(nn.Module):
 
     def _tracker_update_memories(
         self,
-        tracker_inference_states: List[Any],
+        tracker_inference_states: List[TrackerInferenceState],
         frame_idx: int,
         tracker_metadata: Dict[str, Any],
         low_res_masks: Tensor,
-    ):
+    ) -> None:
         """
         Run Sam2 memory encoder, enforcing non-overlapping constraints globally.
         """
@@ -1471,7 +1488,7 @@ class Sam3VideoBase(nn.Module):
         start_idx_gpu = sum(tracker_metadata["num_obj_per_gpu"][: self.rank])
         start_idx_state = start_idx_gpu
         for tracker_state in tracker_inference_states:
-            num_obj_per_state = len(tracker_state["obj_ids"])
+            num_obj_per_state = len(tracker_state.obj_ids)
             if num_obj_per_state == 0:
                 continue
             # Get the local high-res masks and object score logits for this inference state
@@ -1493,7 +1510,7 @@ class Sam3VideoBase(nn.Module):
             )
             local_maskmem_features, local_maskmem_pos_enc = encoded_mem
             # Store encoded memories in the local inference state
-            output_dict = tracker_state["output_dict"]
+            output_dict = tracker_state.output_dict
             for storage_key in ["cond_frame_outputs", "non_cond_frame_outputs"]:
                 if frame_idx not in output_dict[storage_key]:
                     continue
@@ -1517,13 +1534,13 @@ class Sam3VideoBase(nn.Module):
         self,
         frame_idx: int,
         num_frames: int,
-        new_obj_ids: List[int],
+        new_obj_ids: npt.NDArray,
         new_obj_masks: Tensor,
-        tracker_states_local: List[Any],
+        tracker_states_local: List[TrackerInferenceState],
         orig_vid_height: int,
         orig_vid_width: int,
-        feature_cache: Dict,
-    ):
+        feature_cache: Dict[str, Any],
+    ) -> List[TrackerInferenceState]:
         """Add a new object to SAM2 inference states."""
         prev_tracker_state = (
             tracker_states_local[0] if len(tracker_states_local) > 0 else None
@@ -1538,8 +1555,8 @@ class Sam3VideoBase(nn.Module):
             video_width=orig_vid_width,
             num_frames=num_frames,
         )
-        new_tracker_state["backbone_out"] = (
-            prev_tracker_state.get("backbone_out", None)
+        new_tracker_state.backbone_out = (
+            prev_tracker_state.backbone_out
             if prev_tracker_state is not None
             else None
         )
@@ -1571,7 +1588,7 @@ class Sam3VideoBase(nn.Module):
         tracker_states_local.append(new_tracker_state)
         return tracker_states_local
 
-    def _tracker_remove_object(self, tracker_states_local: List[Any], obj_id: int):
+    def _tracker_remove_object(self, tracker_states_local: List[TrackerInferenceState], obj_id: int) -> None:
         """
         Remove an object from SAM2 inference states. This would remove the object from
         all frames in the video.
@@ -1589,8 +1606,8 @@ class Sam3VideoBase(nn.Module):
                 tracker_states_local.append(tracker_inference_state)
 
     def _tracker_remove_objects(
-        self, tracker_states_local: List[Any], obj_ids: list[int]
-    ):
+        self, tracker_states_local: List[TrackerInferenceState], obj_ids: Union[List[int], Set[int]]
+    ) -> None:
         """
         Remove an object from SAM2 inference states. This would remove the object from
         all frames in the video.
@@ -1598,7 +1615,7 @@ class Sam3VideoBase(nn.Module):
         for obj_id in obj_ids:
             self._tracker_remove_object(tracker_states_local, obj_id)
 
-    def _initialize_metadata(self):
+    def _initialize_metadata(self) -> Dict[str, Any]:
         """Initialize metadata for the masklets."""
         tracker_metadata = {
             "obj_ids_per_gpu": [np.array([], np.int64) for _ in range(self.world_size)],
@@ -1647,7 +1664,7 @@ class Sam3VideoBase(nn.Module):
         obj_ids_all_gpu_updated: npt.NDArray,
         det_to_matched_trk_obj_ids: Dict[int, npt.NDArray],
         new_det_obj_ids: npt.NDArray,
-    ):
+    ) -> Dict[str, Any]:
         confirmation_data = rank0_metadata["masklet_confirmation"]
 
         # a) first, expand "confirmation_data" to include new masklets added in this frame
@@ -1693,10 +1710,10 @@ class Sam3VideoBase(nn.Module):
         confirmation_data["consecutive_det_num"] = consecutive_det_num
         return rank0_metadata
 
-    def forward(self, input: BatchedDatapoint, is_inference: bool = False):
+    def forward(self, input: BatchedDatapoint, is_inference: bool = False) -> Any:
         raise NotImplementedError("Evaluation outside demo is not implemented yet")
 
-    def _load_checkpoint(self, ckpt_path: str, strict: bool = True):
+    def _load_checkpoint(self, ckpt_path: str, strict: bool = True) -> None:
         sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)["model"]
         missing_keys, unexpected_keys = self.load_state_dict(sd, strict=strict)
         if len(missing_keys) > 0 or len(unexpected_keys) > 0:
@@ -1704,7 +1721,7 @@ class Sam3VideoBase(nn.Module):
         else:
             logger.info("Loaded ckpt successfully without missing or unexpected keys")
 
-    def prep_for_evaluator(self, video_frames, tracking_res, scores_labels):
+    def prep_for_evaluator(self, video_frames: List[Any], tracking_res: Dict[int, Dict[int, Tensor]], scores_labels: Dict[int, Tuple[Tensor, int]]) -> Dict[str, Any]:
         """This method is only used for benchmark eval (not used in the demo)."""
         num_frames = len(video_frames)
         w, h = video_frames[0].size
@@ -1747,10 +1764,10 @@ class Sam3VideoBase(nn.Module):
         )
         return preds
 
-    def _encode_prompt(self, **kwargs):
+    def _encode_prompt(self, **kwargs: Any) -> Any:
         return self.detector._encode_prompt(**kwargs)
 
-    def _drop_new_det_with_obj_limit(self, new_det_fa_inds, det_scores_np, num_to_keep):
+    def _drop_new_det_with_obj_limit(self, new_det_fa_inds: npt.NDArray, det_scores_np: npt.NDArray, num_to_keep: int) -> npt.NDArray:
         """
         Drop a few new detections based on the maximum number of objects. We drop new objects based
         on their detection scores, keeping the high-scoring ones and dropping the low-scoring ones.

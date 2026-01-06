@@ -1,6 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
-from typing import Tuple
+from typing import Tuple, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.position_encoding import PositionEmbeddingSine
 
 import torch
 import torch.nn as nn
@@ -479,6 +482,9 @@ class FusedMaskEncoder(MaskEncoder):
 
 
 class SequenceGeometryEncoder(nn.Module):
+    pos_enc: "PositionEmbeddingSine"
+    mask_encoder: Optional[MaskEncoder]
+
     """
     This a fully fledged encoder for geometric prompts.
     It assumes boxes are passed in the "normalized CxCyWH" format, and points in normalized xy
@@ -656,7 +662,10 @@ class SequenceGeometryEncoder(nn.Module):
             # We need to denormalize, and convert to [x, y, x, y]
             boxes_xyxy = box_cxcywh_to_xyxy(boxes)
             scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype)
-            scale = scale.pin_memory().to(device=boxes_xyxy.device, non_blocking=True)
+            if boxes_xyxy.device.type == "cuda":
+                scale = scale.pin_memory().to(device=boxes_xyxy.device, non_blocking=True)
+            else:
+                scale = scale.to(device=boxes_xyxy.device)
             scale = scale.view(1, 1, 4)
             boxes_xyxy = boxes_xyxy * scale
             sampled = torchvision.ops.roi_align(

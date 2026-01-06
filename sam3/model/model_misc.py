@@ -8,7 +8,11 @@ import weakref
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from enum import auto, Enum
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.decoder import TransformerDecoder
+    from sam3.model.encoder import TransformerEncoderFusion
 
 import numpy as np
 import torch
@@ -122,6 +126,9 @@ class LayerNorm2d(nn.Module):
 
 
 class TransformerWrapper(nn.Module):
+    encoder: "TransformerEncoderFusion"
+    decoder: Optional["TransformerDecoder"]
+
     def __init__(
         self,
         encoder,

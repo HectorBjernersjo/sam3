@@ -10,12 +10,13 @@ import sys
 import time
 import uuid
 from contextlib import closing
-from typing import List, Optional
+from typing import Any, List
 
 import psutil
 import torch
 
 from sam3.logger import get_logger
+from sam3.model.inference_state import VideoInferenceState, Session
 
 logger = get_logger(__name__)
 
@@ -34,10 +35,16 @@ class Sam3VideoPredictor:
         async_loading_frames=False,
         video_loader_type="cv2",
         apply_temporal_disambiguation: bool = True,
+        device=None,
     ):
         self.async_loading_frames = async_loading_frames
         self.video_loader_type = video_loader_type
         from sam3.model_builder import build_sam3_video_model
+
+        # Determine device - use CUDA if available, else CPU
+        if device is None:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device
 
         self.model = (
             build_sam3_video_model(
@@ -47,8 +54,8 @@ class Sam3VideoPredictor:
                 geo_encoder_use_img_cross_attn=geo_encoder_use_img_cross_attn,
                 strict_state_dict_loading=strict_state_dict_loading,
                 apply_temporal_disambiguation=apply_temporal_disambiguation,
+                device=self.device,
             )
-            .cuda()
             .eval()
         )
 
@@ -99,7 +106,7 @@ class Sam3VideoPredictor:
         else:
             raise RuntimeError(f"invalid request type: {request_type}")
 
-    def start_session(self, resource_path, session_id=None):
+    def start_session(self, resource_path: str, session_id: str | None = None) -> dict[str, str]:
         """
         Start a new inference session on an image or a video. Here `resource_path`
         can be either a path to an image file (for image inference) or an MP4 file
@@ -117,11 +124,14 @@ class Sam3VideoPredictor:
         )
         if not session_id:
             session_id = str(uuid.uuid4())
-        self._ALL_INFERENCE_STATES[session_id] = {
-            "state": inference_state,
-            "session_id": session_id,
-            "start_time": time.time(),
-        }
+        
+        session = Session(
+            state=inference_state,
+            session_id=session_id,
+            start_time=time.time(),
+        )
+        self._ALL_INFERENCE_STATES[session_id] = session
+        
         logger.debug(
             f"started new session {session_id}; {self._get_session_stats()}; "
             f"{self._get_torch_and_gpu_properties()}"
@@ -132,13 +142,13 @@ class Sam3VideoPredictor:
         self,
         session_id: str,
         frame_idx: int,
-        text: Optional[str] = None,
-        points: Optional[List[List[float]]] = None,
-        point_labels: Optional[List[int]] = None,
-        bounding_boxes: Optional[List[List[float]]] = None,
-        bounding_box_labels: Optional[List[int]] = None,
-        obj_id: Optional[int] = None,
-    ):
+        text: str | None = None,
+        points: list[list[float]] | None = None,
+        point_labels: list[int] | None = None,
+        bounding_boxes: list[list[float]] | None = None,
+        bounding_box_labels: list[int] | None = None,
+        obj_id: int | None = None,
+    ) -> dict[str, Any]:
         """Add text, box and/or point prompt on a specific video frame."""
         logger.debug(
             f"add prompt on frame {frame_idx} in session {session_id}: "
@@ -146,7 +156,7 @@ class Sam3VideoPredictor:
             f"{bounding_boxes=}, {bounding_box_labels=}"
         )
         session = self._get_session(session_id)
-        inference_state = session["state"]
+        inference_state = session.state
 
         frame_idx, outputs = self.model.add_prompt(
             inference_state=inference_state,
@@ -171,7 +181,7 @@ class Sam3VideoPredictor:
             f"remove object {obj_id} in session {session_id}: " f"{is_user_action=}"
         )
         session = self._get_session(session_id)
-        inference_state = session["state"]
+        inference_state = session.state
 
         self.model.remove_object(
             inference_state=inference_state,
@@ -192,9 +202,10 @@ class Sam3VideoPredictor:
             f"propagate in video in session {session_id}: "
             f"{propagation_direction=}, {start_frame_idx=}, {max_frame_num_to_track=}"
         )
+        print("proppagattittting!!!!!")
         try:
             session = self._get_session(session_id)
-            inference_state = session["state"]
+            inference_state = session.state
             if propagation_direction not in ["both", "forward", "backward"]:
                 raise ValueError(
                     f"invalid propagation direction: {propagation_direction}"
@@ -229,7 +240,7 @@ class Sam3VideoPredictor:
         """Reset the session to its initial state (as when it's initial opened)."""
         logger.debug(f"reset session {session_id}")
         session = self._get_session(session_id)
-        inference_state = session["state"]
+        inference_state = session.state
         self.model.reset_state(inference_state)
         return {"is_success": True}
 
@@ -250,7 +261,7 @@ class Sam3VideoPredictor:
             logger.info(f"removed session {session_id}; {self._get_session_stats()}")
         return {"is_success": True}
 
-    def _get_session(self, session_id):
+    def _get_session(self, session_id) -> Session:
         session = self._ALL_INFERENCE_STATES.get(session_id, None)
         if session is None:
             raise RuntimeError(
@@ -262,24 +273,28 @@ class Sam3VideoPredictor:
         """Get a statistics string for live sessions and their GPU usage."""
         # print both the session ids and their video frame numbers
         live_session_strs = [
-            f"'{session_id}' ({session['state']['num_frames']} frames)"
+            f"'{session_id}' ({session.state.num_frames} frames)"
             for session_id, session in self._ALL_INFERENCE_STATES.items()
         ]
-        session_stats_str = (
-            f"live sessions: [{', '.join(live_session_strs)}], GPU memory: "
-            f"{torch.cuda.memory_allocated() // 1024**2} MiB used and "
-            f"{torch.cuda.memory_reserved() // 1024**2} MiB reserved"
-            f" (max over time: {torch.cuda.max_memory_allocated() // 1024**2} MiB used "
-            f"and {torch.cuda.max_memory_reserved() // 1024**2} MiB reserved)"
-        )
+        session_stats_str = f"live sessions: [{', '.join(live_session_strs)}]"
+        if torch.cuda.is_available():
+            session_stats_str += (
+                f", GPU memory: "
+                f"{torch.cuda.memory_allocated() // 1024**2} MiB used and "
+                f"{torch.cuda.memory_reserved() // 1024**2} MiB reserved"
+                f" (max over time: {torch.cuda.max_memory_allocated() // 1024**2} MiB used "
+                f"and {torch.cuda.max_memory_reserved() // 1024**2} MiB reserved)"
+            )
         return session_stats_str
 
     def _get_torch_and_gpu_properties(self):
         """Get a string for PyTorch and GPU properties (for logging and debugging)."""
-        torch_and_gpu_str = (
-            f"torch: {torch.__version__} with CUDA arch {torch.cuda.get_arch_list()}, "
-            f"GPU device: {torch.cuda.get_device_properties(torch.cuda.current_device())}"
-        )
+        torch_and_gpu_str = f"torch: {torch.__version__}"
+        if torch.cuda.is_available():
+            torch_and_gpu_str += (
+                f" with CUDA arch {torch.cuda.get_arch_list()}, "
+                f"GPU device: {torch.cuda.get_device_properties(torch.cuda.current_device())}"
+            )
         return torch_and_gpu_str
 
     def shutdown(self):
@@ -290,32 +305,44 @@ class Sam3VideoPredictor:
 class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
     def __init__(self, *model_args, gpus_to_use=None, **model_kwargs):
         if gpus_to_use is None:
-            # if not specified, use only the current GPU by default
-            gpus_to_use = [torch.cuda.current_device()]
+            if torch.cuda.is_available():
+                # if not specified, use only the current GPU by default
+                gpus_to_use = [torch.cuda.current_device()]
+            else:
+                gpus_to_use = []
 
         IS_MAIN_PROCESS = os.getenv("IS_MAIN_PROCESS", "1") == "1"
         if IS_MAIN_PROCESS:
             gpus_to_use = sorted(set(gpus_to_use))
-            logger.info(f"using the following GPU IDs: {gpus_to_use}")
-            assert len(gpus_to_use) > 0 and all(isinstance(i, int) for i in gpus_to_use)
-            assert all(0 <= i < torch.cuda.device_count() for i in gpus_to_use)
+            if len(gpus_to_use) > 0:
+                logger.info(f"using the following GPU IDs: {gpus_to_use}")
+                assert all(isinstance(i, int) for i in gpus_to_use)
+                assert all(0 <= i < torch.cuda.device_count() for i in gpus_to_use)
+            else:
+                logger.info("no GPUs specified or available; using CPU")
+
             os.environ["MASTER_ADDR"] = "localhost"
             os.environ["MASTER_PORT"] = f"{self._find_free_port()}"
             os.environ["RANK"] = "0"
-            os.environ["WORLD_SIZE"] = f"{len(gpus_to_use)}"
+            os.environ["WORLD_SIZE"] = f"{max(1, len(gpus_to_use))}"
 
         self.gpus_to_use = gpus_to_use
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.rank_str = f"rank={self.rank} with world_size={self.world_size}"
-        self.device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
-        torch.cuda.set_device(self.device)
+
+        if len(self.gpus_to_use) > 0:
+            self.device = torch.device(f"cuda:{self.gpus_to_use[self.rank]}")
+            torch.cuda.set_device(self.device)
+        else:
+            self.device = torch.device("cpu")
+
         self.has_shutdown = False
         if self.rank == 0:
             logger.info("\n\n\n\t*** START loading model on all ranks ***\n\n")
 
         logger.info(f"loading model on {self.rank_str} -- this could take a while ...")
-        super().__init__(*model_args, **model_kwargs)
+        super().__init__(*model_args, device=self.device, **model_kwargs)
         logger.info(f"loading model on {self.rank_str} -- DONE locally")
 
         if self.world_size > 1 and self.rank == 0:
@@ -428,7 +455,7 @@ class Sam3VideoPredictorMultiGPU(Sam3VideoPredictor):
             device_id=self.device,
         )
         # warm-up the NCCL process group by running a dummy all-reduce
-        tensor = torch.ones(1024, 1024).cuda()
+        tensor = torch.ones(1024, 1024).to(self.device)
         torch.distributed.all_reduce(tensor)
         logger.debug(f"started NCCL process group on {rank=} with {world_size=}")
 

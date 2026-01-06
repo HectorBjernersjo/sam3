@@ -3,7 +3,10 @@
 """Provides utility to combine a vision backbone with a language backbone."""
 
 from copy import copy
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sam3.model.text_encoder_ve import VETextEncoder
 
 import torch
 import torch.nn as nn
@@ -15,6 +18,9 @@ from .necks import Sam3DualViTDetNeck
 
 
 class SAM3VLBackbone(nn.Module):
+    vision_backbone: Sam3DualViTDetNeck
+    language_backbone: "VETextEncoder"
+
     """This backbone combines a vision backbone and a language backbone without fusion.
     As such it is more of a convenience wrapper to handle the two backbones together.
 
@@ -119,8 +125,10 @@ class SAM3VLBackbone(nn.Module):
         return output
 
     def forward_text(
-        self, captions, input_boxes=None, additional_text=None, device="cuda"
+        self, captions, input_boxes=None, additional_text=None, device=None
     ):
+        if device is None:
+            device = next(self.parameters()).device
         return activation_ckpt_wrapper(self._forward_text_no_ack_ckpt)(
             captions=captions,
             input_boxes=input_boxes,
@@ -134,8 +142,10 @@ class SAM3VLBackbone(nn.Module):
         captions,
         input_boxes=None,
         additional_text=None,
-        device="cuda",
+        device=None,
     ):
+        if device is None:
+            device = next(self.parameters()).device
         output = {}
 
         # Forward through text_encoder

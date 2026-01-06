@@ -29,9 +29,9 @@ class Sam3DualViTDetNeck(nn.Module):
         :param d_model: the dimension of the model
         """
         super().__init__()
-        self.trunk = trunk
-        self.position_encoding = position_encoding
-        self.convs = nn.ModuleList()
+        self.trunk: nn.Module = trunk
+        self.position_encoding: nn.Module = position_encoding
+        self.convs: nn.ModuleList = nn.ModuleList()
 
         self.scale_factors = scale_factors
         use_bias = True
@@ -92,7 +92,7 @@ class Sam3DualViTDetNeck(nn.Module):
             )
             self.convs.append(current)
 
-        self.sam2_convs = None
+        self.sam2_convs: Optional[nn.ModuleList] = None
         if add_sam2_neck:
             # Assumes sam2 neck is just a clone of the original neck
             self.sam2_convs = deepcopy(self.convs)

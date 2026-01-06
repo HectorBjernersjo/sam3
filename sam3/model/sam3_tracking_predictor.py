@@ -8,6 +8,7 @@ import torch
 from sam3.model.sam3_tracker_base import concat_points, NO_OBJ_SCORE, Sam3TrackerBase
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.utils.sam2_utils import load_video_frames
+from sam3.model.inference_state import TrackerInferenceState
 from tqdm.auto import tqdm
 
 
@@ -46,7 +47,11 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         self.max_point_num_in_prompt_enc = max_point_num_in_prompt_enc
         self.non_overlap_masks_for_output = non_overlap_masks_for_output
 
-        self.bf16_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        self.bf16_context = torch.autocast(
+            device_type=self.device.type,
+            dtype=torch.bfloat16,
+            enabled=(self.device.type != "cpu"),
+        )
         self.bf16_context.__enter__()  # keep using for the entire model process
 
         self.iter_use_prev_mask_pred = True
@@ -65,20 +70,20 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         async_loading_frames=False,
     ):
         """Initialize a inference state."""
-        inference_state = {}
+        inference_state = TrackerInferenceState()
         # whether to offload the video frames to CPU memory
         # turning on this option saves the GPU memory with only a very small overhead
-        inference_state["offload_video_to_cpu"] = offload_video_to_cpu
+        inference_state.offload_video_to_cpu = offload_video_to_cpu
         # whether to offload the inference state to CPU memory
         # turning on this option saves the GPU memory at the cost of a lower tracking fps
         # (e.g. in a test case of 768x768 model, fps dropped from 27 to 24 when tracking one object
         # and from 24 to 21 when tracking two objects)
-        inference_state["offload_state_to_cpu"] = offload_state_to_cpu
-        inference_state["device"] = self.device
+        inference_state.offload_state_to_cpu = offload_state_to_cpu
+        inference_state.device = self.device
         if offload_state_to_cpu:
-            inference_state["storage_device"] = torch.device("cpu")
+            inference_state.storage_device = torch.device("cpu")
         else:
-            inference_state["storage_device"] = torch.device("cuda")
+            inference_state.storage_device = self.device
 
         if video_path is not None:
             images, video_height, video_width = load_video_frames(
@@ -86,77 +91,77 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 image_size=self.image_size,
                 offload_video_to_cpu=offload_video_to_cpu,
                 async_loading_frames=async_loading_frames,
-                compute_device=inference_state["storage_device"],
+                compute_device=inference_state.storage_device,
             )
-            inference_state["images"] = images
-            inference_state["num_frames"] = len(images)
-            inference_state["video_height"] = video_height
-            inference_state["video_width"] = video_width
+            inference_state.images = images
+            inference_state.num_frames = len(images)
+            inference_state.video_height = video_height
+            inference_state.video_width = video_width
         else:
             # the original video height and width, used for resizing final output scores
-            inference_state["video_height"] = video_height
-            inference_state["video_width"] = video_width
-            inference_state["num_frames"] = num_frames
+            inference_state.video_height = video_height
+            inference_state.video_width = video_width
+            inference_state.num_frames = num_frames
         # inputs on each frame
-        inference_state["point_inputs_per_obj"] = {}
-        inference_state["mask_inputs_per_obj"] = {}
+        inference_state.point_inputs_per_obj = {}
+        inference_state.mask_inputs_per_obj = {}
         # visual features on a small number of recently visited frames for quick interactions
-        inference_state["cached_features"] = (
+        inference_state.cached_features = (
             {} if cached_features is None else cached_features
         )
         # values that don't change across frames (so we only need to hold one copy of them)
-        inference_state["constants"] = {}
+        inference_state.constants = {}
         # mapping between client-side object id and model-side object index
-        inference_state["obj_id_to_idx"] = OrderedDict()
-        inference_state["obj_idx_to_id"] = OrderedDict()
-        inference_state["obj_ids"] = []
+        inference_state.obj_id_to_idx = OrderedDict()
+        inference_state.obj_idx_to_id = OrderedDict()
+        inference_state.obj_ids = []
         # A storage to hold the model's tracking results and states on each frame
-        inference_state["output_dict"] = {
+        inference_state.output_dict = {
             "cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
             "non_cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
         }
         # The index of the frame that received the first annotation
-        inference_state["first_ann_frame_idx"] = None
+        inference_state.first_ann_frame_idx = None
         # Slice (view) of each object tracking results, sharing the same memory with "output_dict"
-        inference_state["output_dict_per_obj"] = {}
+        inference_state.output_dict_per_obj = {}
         # A temporary storage to hold new outputs when user interact with a frame
         # to add clicks or mask (it's merged into "output_dict" before propagation starts)
-        inference_state["temp_output_dict_per_obj"] = {}
+        inference_state.temp_output_dict_per_obj = {}
         # Frames that already holds consolidated outputs from click or mask inputs
         # (we directly use their consolidated outputs during tracking)
-        inference_state["consolidated_frame_inds"] = {
+        inference_state.consolidated_frame_inds = {
             "cond_frame_outputs": set(),  # set containing frame indices
             "non_cond_frame_outputs": set(),  # set containing frame indices
         }
         # metadata for each tracking frame (e.g. which direction it's tracked)
-        inference_state["tracking_has_started"] = False
-        inference_state["frames_already_tracked"] = {}
+        inference_state.tracking_has_started = False
+        inference_state.frames_already_tracked = {}
         self.clear_all_points_in_video(inference_state)
         return inference_state
 
     def _obj_id_to_idx(self, inference_state, obj_id):
         """Map client-side object id to model-side object index."""
-        obj_idx = inference_state["obj_id_to_idx"].get(obj_id, None)
+        obj_idx = inference_state.obj_id_to_idx.get(obj_id, None)
         if obj_idx is not None:
             return obj_idx
 
         # This is a new object id not sent to the server before. We only allow adding
         # new objects *before* the tracking starts.
-        allow_new_object = not inference_state["tracking_has_started"]
+        allow_new_object = not inference_state.tracking_has_started
         if allow_new_object:
             # get the next object slot
-            obj_idx = len(inference_state["obj_id_to_idx"])
-            inference_state["obj_id_to_idx"][obj_id] = obj_idx
-            inference_state["obj_idx_to_id"][obj_idx] = obj_id
-            inference_state["obj_ids"] = list(inference_state["obj_id_to_idx"])
+            obj_idx = len(inference_state.obj_id_to_idx)
+            inference_state.obj_id_to_idx[obj_id] = obj_idx
+            inference_state.obj_idx_to_id[obj_idx] = obj_id
+            inference_state.obj_ids = list(inference_state.obj_id_to_idx)
             # set up input and output structures for this object
-            inference_state["point_inputs_per_obj"][obj_idx] = {}
-            inference_state["mask_inputs_per_obj"][obj_idx] = {}
-            inference_state["output_dict_per_obj"][obj_idx] = {
+            inference_state.point_inputs_per_obj[obj_idx] = {}
+            inference_state.mask_inputs_per_obj[obj_idx] = {}
+            inference_state.output_dict_per_obj[obj_idx] = {
                 "cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
                 "non_cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
             }
-            inference_state["temp_output_dict_per_obj"][obj_idx] = {
+            inference_state.temp_output_dict_per_obj[obj_idx] = {
                 "cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
                 "non_cond_frame_outputs": {},  # dict containing {frame_idx: <out>}
             }
@@ -164,16 +169,16 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         else:
             raise RuntimeError(
                 f"Cannot add new object id {obj_id} after tracking starts. "
-                f"All existing object ids: {inference_state['obj_ids']}."
+                f"All existing object ids: {inference_state.obj_ids}."
             )
 
     def _obj_idx_to_id(self, inference_state, obj_idx):
         """Map model-side object index to client-side object id."""
-        return inference_state["obj_idx_to_id"][obj_idx]
+        return inference_state.obj_idx_to_id[obj_idx]
 
     def _get_obj_num(self, inference_state):
         """Get the total number of unique object ids received so far in this session."""
-        return len(inference_state["obj_idx_to_id"])
+        return len(inference_state.obj_idx_to_id)
 
     @torch.inference_mode()
     def add_new_points_or_box(
@@ -191,8 +196,8 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
     ):
         """Add new points to a frame."""
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
-        point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
-        mask_inputs_per_frame = inference_state["mask_inputs_per_obj"][obj_idx]
+        point_inputs_per_frame = inference_state.point_inputs_per_obj[obj_idx]
+        mask_inputs_per_frame = inference_state.mask_inputs_per_obj[obj_idx]
 
         if (points is not None) != (labels is not None):
             raise ValueError("points and labels must be provided together")
@@ -236,8 +241,8 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             points = torch.cat([box_coords, points], dim=1)
             labels = torch.cat([box_labels, labels], dim=1)
 
-        points = points.to(inference_state["device"])
-        labels = labels.to(inference_state["device"])
+        points = points.to(inference_state.device)
+        labels = labels.to(inference_state.device)
 
         if not clear_old_points:
             point_inputs = point_inputs_per_frame.get(frame_idx, None)
@@ -251,14 +256,14 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # frame, meaning that the inputs points are to generate segments on this frame without
         # using any memory from other frames, like in SAM. Otherwise (if it has been tracked),
         # the input points will be used to correct the already tracked masks.
-        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
+        is_init_cond_frame = frame_idx not in inference_state.frames_already_tracked
         # whether to track in reverse time order
         if is_init_cond_frame:
             reverse = False
         else:
-            reverse = inference_state["frames_already_tracked"][frame_idx]["reverse"]
-        obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
-        obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
+            reverse = inference_state.frames_already_tracked[frame_idx]["reverse"]
+        obj_output_dict = inference_state.output_dict_per_obj[obj_idx]
+        obj_temp_output_dict = inference_state.temp_output_dict_per_obj[obj_idx]
         # Add a frame to conditioning output if it's an initial conditioning frame or
         # if the model sees all frames receiving clicks/mask as conditioning frames.
         is_cond = is_init_cond_frame or self.add_all_frames_to_correct_as_cond
@@ -300,7 +305,9 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                     prev_out = obj_output_dict["non_cond_frame_outputs"].get(frame_idx)
 
             if prev_out is not None and prev_out["pred_masks"] is not None:
-                prev_sam_mask_logits = prev_out["pred_masks"].cuda(non_blocking=True)
+                prev_sam_mask_logits = prev_out["pred_masks"].to(
+                    device=inference_state.device, non_blocking=True
+                )
                 # Clamp the scale of prev_sam_mask_logits to avoid rare numerical issues.
                 prev_sam_mask_logits = torch.clamp(prev_sam_mask_logits, -32.0, 32.0)
         current_out, _ = self._run_single_frame_inference(
@@ -324,7 +331,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         obj_temp_output_dict[storage_key][frame_idx] = current_out
 
         # Resize the output mask to the original video resolution
-        obj_ids = inference_state["obj_ids"]
+        obj_ids = inference_state.obj_ids
         consolidated_out = self._consolidate_temp_output_across_obj(
             inference_state,
             frame_idx,
@@ -349,13 +356,13 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
     ):
         """Add new mask to a frame."""
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
-        point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
-        mask_inputs_per_frame = inference_state["mask_inputs_per_obj"][obj_idx]
+        point_inputs_per_frame = inference_state.point_inputs_per_obj[obj_idx]
+        mask_inputs_per_frame = inference_state.mask_inputs_per_obj[obj_idx]
 
         assert mask.dim() == 2
         mask_H, mask_W = mask.shape
         mask_inputs_orig = mask[None, None]  # add batch and channel dimension
-        mask_inputs_orig = mask_inputs_orig.float().to(inference_state["device"])
+        mask_inputs_orig = mask_inputs_orig.float().to(inference_state.device)
 
         # resize the mask if it doesn't match the model's input mask size
         if mask_H != self.input_mask_size or mask_W != self.input_mask_size:
@@ -370,8 +377,8 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             mask_inputs = mask_inputs_orig
 
         # also get the mask at the original video resolution (for outputting)
-        video_H = inference_state["video_height"]
-        video_W = inference_state["video_width"]
+        video_H = inference_state.video_height
+        video_W = inference_state.video_width
         if mask_H != video_H or mask_W != video_W:
             mask_inputs_video_res = torch.nn.functional.interpolate(
                 mask_inputs_orig,
@@ -391,14 +398,14 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # frame, meaning that the inputs points are to generate segments on this frame without
         # using any memory from other frames, like in SAM. Otherwise (if it has been tracked),
         # the input points will be used to correct the already tracked masks.
-        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
+        is_init_cond_frame = frame_idx not in inference_state.frames_already_tracked
         # whether to track in reverse time order
         if is_init_cond_frame:
             reverse = False
         else:
-            reverse = inference_state["frames_already_tracked"][frame_idx]["reverse"]
-        obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
-        obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
+            reverse = inference_state.frames_already_tracked[frame_idx]["reverse"]
+        obj_output_dict = inference_state.output_dict_per_obj[obj_idx]
+        obj_temp_output_dict = inference_state.temp_output_dict_per_obj[obj_idx]
         # Add a frame to conditioning output if it's an initial conditioning frame or
         # if the model sees all frames receiving clicks/mask as conditioning frames.
         is_cond = is_init_cond_frame or self.add_all_frames_to_correct_as_cond
@@ -430,7 +437,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # Add the output to the output dict (to be used as future memory)
         obj_temp_output_dict[storage_key][frame_idx] = current_out
         # Remove the overlapping proportion of other objects' input masks on this frame
-        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
+        temp_output_dict_per_obj = inference_state.temp_output_dict_per_obj
         for obj_idx2, obj_temp_output_dict2 in temp_output_dict_per_obj.items():
             if obj_idx2 == obj_idx:
                 continue
@@ -443,7 +450,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 )
 
         # Resize the output mask to the original video resolution
-        obj_ids = inference_state["obj_ids"]
+        obj_ids = inference_state.obj_ids
         consolidated_out = self._consolidate_temp_output_across_obj(
             inference_state,
             frame_idx,
@@ -466,9 +473,9 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         Resize the object scores to the original video resolution (video_res_masks)
         and apply non-overlapping constraints for final output.
         """
-        device = inference_state["device"]
-        video_H = inference_state["video_height"]
-        video_W = inference_state["video_width"]
+        device = inference_state.device
+        video_H = inference_state.video_height
+        video_W = inference_state.video_width
         any_res_masks = any_res_masks.to(device, non_blocking=True)
         if any_res_masks.shape[-2:] == (video_H, video_W):
             video_res_masks = any_res_masks
@@ -511,8 +518,8 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # video resolution (to provide a better editing experience for mask prompts).
         if consolidate_at_video_res:
             assert not run_mem_encoder, "memory encoder cannot run at video resolution"
-            consolidated_H = inference_state["video_height"]
-            consolidated_W = inference_state["video_width"]
+            consolidated_H = inference_state.video_height
+            consolidated_W = inference_state.video_width
             consolidated_mask_key = "pred_masks_video_res"
         else:
             consolidated_H = consolidated_W = self.low_res_mask_size
@@ -529,13 +536,13 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 size=(batch_size, 1, consolidated_H, consolidated_W),
                 fill_value=NO_OBJ_SCORE,
                 dtype=torch.float32,
-                device=inference_state["storage_device"],
+                device=inference_state.storage_device,
             ),
             "obj_ptr": torch.full(
                 size=(batch_size, self.hidden_dim),
                 fill_value=NO_OBJ_SCORE,
                 dtype=torch.float32,
-                device=inference_state["device"],
+                device=inference_state.device,
             ),
             "object_score_logits": torch.full(
                 size=(batch_size, 1),
@@ -543,7 +550,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 # present as sigmoid(10)=1, same as in `predict_masks` of `MaskDecoder`
                 fill_value=10.0,
                 dtype=torch.float32,
-                device=inference_state["device"],
+                device=inference_state.device,
             ),
         }
         if self.use_memory_selection:
@@ -551,12 +558,12 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 size=(batch_size, 1),
                 fill_value=0.0,
                 dtype=torch.float32,
-                device=inference_state["device"],
+                device=inference_state.device,
             )
         empty_mask_ptr = None
         for obj_idx in range(batch_size):
-            obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
-            obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
+            obj_temp_output_dict = inference_state.temp_output_dict_per_obj[obj_idx]
+            obj_output_dict = inference_state.output_dict_per_obj[obj_idx]
             out = obj_temp_output_dict[storage_key].get(frame_idx, None)
             # If the object doesn't appear in "temp_output_dict_per_obj" on this frame,
             # we fall back and look up its previous output in "output_dict_per_obj".
@@ -607,7 +614,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # Optionally, apply non-overlapping constraints on the consolidated scores
         # and rerun the memory encoder
         if run_mem_encoder:
-            device = inference_state["device"]
+            device = inference_state.device
             high_res_masks = torch.nn.functional.interpolate(
                 consolidated_out["pred_masks"].to(device, non_blocking=True),
                 size=(self.image_size, self.image_size),
@@ -635,7 +642,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         mask_inputs = torch.zeros(
             (batch_size, 1, self.image_size, self.image_size),
             dtype=torch.float32,
-            device=inference_state["device"],
+            device=inference_state.device,
         )
 
         # Retrieve correct image features
@@ -661,7 +668,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 "cond_frame_outputs": {},
                 "non_cond_frame_outputs": {},
             },
-            num_frames=inference_state["num_frames"],
+            num_frames=inference_state.num_frames,
             track_in_reverse=False,
             run_mem_encoder=False,
             prev_sam_mask_logits=None,
@@ -672,17 +679,17 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
     def propagate_in_video_preflight(self, inference_state, run_mem_encoder=True):
         """Prepare inference_state and consolidate temporary outputs before tracking."""
         # Tracking has started and we don't allow adding new objects until session is reset.
-        inference_state["tracking_has_started"] = True
+        inference_state.tracking_has_started = True
         batch_size = self._get_obj_num(inference_state)
 
         # Consolidate per-object temporary outputs in "temp_output_dict_per_obj" and
         # add them into "output_dict".
-        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
-        output_dict = inference_state["output_dict"]
+        temp_output_dict_per_obj = inference_state.temp_output_dict_per_obj
+        output_dict = inference_state.output_dict
         # "consolidated_frame_inds" contains indices of those frames where consolidated
         # temporary outputs have been added (either in this call or any previous calls
         # to `propagate_in_video_preflight`).
-        consolidated_frame_inds = inference_state["consolidated_frame_inds"]
+        consolidated_frame_inds = inference_state.consolidated_frame_inds
         for is_cond in [False, True]:
             # Separately consolidate conditioning and non-conditioning temp outptus
             storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
@@ -721,7 +728,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # output on the same frame in "non_cond_frame_outputs"
         for frame_idx in output_dict["cond_frame_outputs"]:
             output_dict["non_cond_frame_outputs"].pop(frame_idx, None)
-        for obj_output_dict in inference_state["output_dict_per_obj"].values():
+        for obj_output_dict in inference_state.output_dict_per_obj.values():
             for frame_idx in obj_output_dict["cond_frame_outputs"]:
                 obj_output_dict["non_cond_frame_outputs"].pop(frame_idx, None)
         for frame_idx in consolidated_frame_inds["cond_frame_outputs"]:
@@ -735,38 +742,38 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             | consolidated_frame_inds["non_cond_frame_outputs"]
         )
         input_frames_inds = set()
-        for point_inputs_per_frame in inference_state["point_inputs_per_obj"].values():
+        for point_inputs_per_frame in inference_state.point_inputs_per_obj.values():
             input_frames_inds.update(point_inputs_per_frame.keys())
-        for mask_inputs_per_frame in inference_state["mask_inputs_per_obj"].values():
+        for mask_inputs_per_frame in inference_state.mask_inputs_per_obj.values():
             input_frames_inds.update(mask_inputs_per_frame.keys())
         assert all_consolidated_frame_inds == input_frames_inds
         # Record the first interacted frame index (for tracking start)
-        if inference_state["first_ann_frame_idx"] is None:
-            inference_state["first_ann_frame_idx"] = min(
+        if inference_state.first_ann_frame_idx is None:
+            inference_state.first_ann_frame_idx = min(
                 input_frames_inds, default=None
             )
         # In case `first_ann_frame_idx` is not in the conditioning frames (e.g. because
         # we cleared the input points on that frame), pick the first conditioning frame
         if (
-            inference_state["first_ann_frame_idx"]
+            inference_state.first_ann_frame_idx
             not in output_dict["cond_frame_outputs"]
         ):
-            inference_state["first_ann_frame_idx"] = min(
+            inference_state.first_ann_frame_idx = min(
                 output_dict["cond_frame_outputs"], default=None
             )
 
     def _get_processing_order(
         self, inference_state, start_frame_idx, max_frame_num_to_track, reverse
     ):
-        num_frames = inference_state["num_frames"]
+        num_frames = inference_state.num_frames
         # set start index, end index, and processing order
         if self.always_start_from_first_ann_frame:
             # in this case, we always start tracking from the frame where we receive
             # the initial annotation and ignore the provided start_frame_idx
-            start_frame_idx = inference_state["first_ann_frame_idx"]
+            start_frame_idx = inference_state.first_ann_frame_idx
         if start_frame_idx is None:
             # default: start from the earliest frame with input points
-            start_frame_idx = min(inference_state["output_dict"]["cond_frame_outputs"])
+            start_frame_idx = min(inference_state.output_dict["cond_frame_outputs"])
         if max_frame_num_to_track is None:
             # default: track all the frames in the video
             max_frame_num_to_track = num_frames
@@ -788,26 +795,26 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
     @torch.inference_mode()
     def propagate_in_video(
         self,
-        inference_state,
-        start_frame_idx,
-        max_frame_num_to_track,
-        reverse,
-        tqdm_disable=False,
-        obj_ids=None,
-        run_mem_encoder=True,
-        propagate_preflight=False,
+        inference_state: TrackerInferenceState,
+        start_frame_idx: int | None,
+        max_frame_num_to_track: int | None,
+        reverse: bool,
+        tqdm_disable: bool = False,
+        obj_ids: list[int] | None = None,
+        run_mem_encoder: bool = True,
+        propagate_preflight: bool = False,
     ):
         """Propagate the input points across frames to track in the entire video."""
         if propagate_preflight:
             self.propagate_in_video_preflight(inference_state)
         # NOTE: This is a copy from the parent class, except that we return object scores as well.
-        output_dict = inference_state["output_dict"]
-        consolidated_frame_inds = inference_state["consolidated_frame_inds"]
+        output_dict = inference_state.output_dict
+        consolidated_frame_inds = inference_state.consolidated_frame_inds
         if obj_ids is not None:
             raise NotImplementedError(
                 "Per-object tracking yet for batched inference if not implemented."
             )
-        obj_ids = inference_state["obj_ids"]
+        obj_ids = inference_state.obj_ids
         batch_size = self._get_obj_num(inference_state)
         if len(output_dict["cond_frame_outputs"]) == 0:
             raise RuntimeError("No points are provided; please add points first")
@@ -862,7 +869,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             self._add_output_per_object(
                 inference_state, frame_idx, current_out, storage_key
             )
-            inference_state["frames_already_tracked"][frame_idx] = {"reverse": reverse}
+            inference_state.frames_already_tracked[frame_idx] = {"reverse": reverse}
 
             # Resize the output mask to the original video resolution (we directly use
             # the mask scores on GPU for output to avoid any CPU conversion in between)
@@ -884,7 +891,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         maskmem_pos_enc = current_out["maskmem_pos_enc"]
         assert maskmem_pos_enc is None or isinstance(maskmem_pos_enc, list)
 
-        output_dict_per_obj = inference_state["output_dict_per_obj"]
+        output_dict_per_obj = inference_state.output_dict_per_obj
         for obj_idx, obj_output_dict in output_dict_per_obj.items():
             obj_slice = slice(obj_idx, obj_idx + 1)
             obj_out = {
@@ -910,10 +917,10 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
 
         # Clear the conditioning information on the given frame
-        inference_state["point_inputs_per_obj"][obj_idx].pop(frame_idx, None)
-        inference_state["mask_inputs_per_obj"][obj_idx].pop(frame_idx, None)
+        inference_state.point_inputs_per_obj[obj_idx].pop(frame_idx, None)
+        inference_state.mask_inputs_per_obj[obj_idx].pop(frame_idx, None)
 
-        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
+        temp_output_dict_per_obj = inference_state.temp_output_dict_per_obj
         temp_output_dict_per_obj[obj_idx]["cond_frame_outputs"].pop(frame_idx, None)
         temp_output_dict_per_obj[obj_idx]["non_cond_frame_outputs"].pop(frame_idx, None)
 
@@ -921,18 +928,18 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         batch_size = self._get_obj_num(inference_state)
         frame_has_input = False
         for obj_idx2 in range(batch_size):
-            if frame_idx in inference_state["point_inputs_per_obj"][obj_idx2]:
+            if frame_idx in inference_state.point_inputs_per_obj[obj_idx2]:
                 frame_has_input = True
                 break
-            if frame_idx in inference_state["mask_inputs_per_obj"][obj_idx2]:
+            if frame_idx in inference_state.mask_inputs_per_obj[obj_idx2]:
                 frame_has_input = True
                 break
 
         # If this frame has no remaining inputs for any objects, we further clear its
         # conditioning frame status
         if not frame_has_input:
-            output_dict = inference_state["output_dict"]
-            consolidated_frame_inds = inference_state["consolidated_frame_inds"]
+            output_dict = inference_state.output_dict
+            consolidated_frame_inds = inference_state.consolidated_frame_inds
             consolidated_frame_inds["cond_frame_outputs"].discard(frame_idx)
             consolidated_frame_inds["non_cond_frame_outputs"].discard(frame_idx)
             # Remove the frame's conditioning output (possibly downgrading it to non-conditioning)
@@ -941,10 +948,10 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 # The frame is not a conditioning frame anymore since it's not receiving inputs,
                 # so we "downgrade" its output (if exists) to a non-conditioning frame output.
                 output_dict["non_cond_frame_outputs"][frame_idx] = out
-                inference_state["frames_already_tracked"].pop(frame_idx, None)
+                inference_state.frames_already_tracked.pop(frame_idx, None)
             # Similarly, do it for the sliced output on each object.
             for obj_idx2 in range(batch_size):
-                obj_output_dict = inference_state["output_dict_per_obj"][obj_idx2]
+                obj_output_dict = inference_state.output_dict_per_obj[obj_idx2]
                 obj_out = obj_output_dict["cond_frame_outputs"].pop(frame_idx, None)
                 if obj_out is not None:
                     obj_output_dict["non_cond_frame_outputs"][frame_idx] = obj_out
@@ -956,7 +963,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         if not need_output:
             return
         # Finally, output updated masks per object (after removing the inputs above)
-        obj_ids = inference_state["obj_ids"]
+        obj_ids = inference_state.obj_ids
         is_cond = any(
             frame_idx in obj_temp_output_dict["cond_frame_outputs"]
             for obj_temp_output_dict in temp_output_dict_per_obj.values()
@@ -979,38 +986,38 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         """Remove all input points or mask in all frames throughout the video."""
         self._reset_tracking_results(inference_state)
         # Remove all object ids
-        inference_state["obj_id_to_idx"].clear()
-        inference_state["obj_idx_to_id"].clear()
-        inference_state["obj_ids"].clear()
-        inference_state["point_inputs_per_obj"].clear()
-        inference_state["mask_inputs_per_obj"].clear()
-        inference_state["output_dict_per_obj"].clear()
-        inference_state["temp_output_dict_per_obj"].clear()
+        inference_state.obj_id_to_idx.clear()
+        inference_state.obj_idx_to_id.clear()
+        inference_state.obj_ids.clear()
+        inference_state.point_inputs_per_obj.clear()
+        inference_state.mask_inputs_per_obj.clear()
+        inference_state.output_dict_per_obj.clear()
+        inference_state.temp_output_dict_per_obj.clear()
 
     def _reset_tracking_results(self, inference_state):
         """Reset all tracking inputs and results across the videos."""
-        for v in inference_state["point_inputs_per_obj"].values():
+        for v in inference_state.point_inputs_per_obj.values():
             v.clear()
-        for v in inference_state["mask_inputs_per_obj"].values():
+        for v in inference_state.mask_inputs_per_obj.values():
             v.clear()
-        for v in inference_state["output_dict_per_obj"].values():
+        for v in inference_state.output_dict_per_obj.values():
             v["cond_frame_outputs"].clear()
             v["non_cond_frame_outputs"].clear()
-        for v in inference_state["temp_output_dict_per_obj"].values():
+        for v in inference_state.temp_output_dict_per_obj.values():
             v["cond_frame_outputs"].clear()
             v["non_cond_frame_outputs"].clear()
-        inference_state["output_dict"]["cond_frame_outputs"].clear()
-        inference_state["output_dict"]["non_cond_frame_outputs"].clear()
-        inference_state["consolidated_frame_inds"]["cond_frame_outputs"].clear()
-        inference_state["consolidated_frame_inds"]["non_cond_frame_outputs"].clear()
-        inference_state["tracking_has_started"] = False
-        inference_state["frames_already_tracked"].clear()
-        inference_state["first_ann_frame_idx"] = None
+        inference_state.output_dict["cond_frame_outputs"].clear()
+        inference_state.output_dict["non_cond_frame_outputs"].clear()
+        inference_state.consolidated_frame_inds["cond_frame_outputs"].clear()
+        inference_state.consolidated_frame_inds["non_cond_frame_outputs"].clear()
+        inference_state.tracking_has_started = False
+        inference_state.frames_already_tracked.clear()
+        inference_state.first_ann_frame_idx = None
 
     def _get_image_feature(self, inference_state, frame_idx, batch_size):
         """Compute the image features on a given frame."""
         # Look up in the cache
-        image, backbone_out = inference_state["cached_features"].get(
+        image, backbone_out = inference_state.cached_features.get(
             frame_idx, (None, None)
         )
         if backbone_out is None:
@@ -1021,11 +1028,16 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 )
             else:
                 # Cache miss -- we will run inference on a single image
-                image = inference_state["images"][frame_idx].cuda().float().unsqueeze(0)
+                image = (
+                    inference_state.images[frame_idx]
+                    .to(device=self.device)
+                    .float()
+                    .unsqueeze(0)
+                )
                 backbone_out = self.forward_image(image)
                 # Cache the most recent frame's feature (for repeated interactions with
                 # a frame; we can use an LRU cache for more frames in the future).
-                inference_state["cached_features"] = {frame_idx: (image, backbone_out)}
+                inference_state.cached_features = {frame_idx: (image, backbone_out)}
         if "tracker_backbone_out" in backbone_out:
             backbone_out = backbone_out["tracker_backbone_out"]  # get backbone output
 
@@ -1082,7 +1094,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
             point_inputs=point_inputs,
             mask_inputs=mask_inputs,
             output_dict=output_dict,
-            num_frames=inference_state["num_frames"],
+            num_frames=inference_state.num_frames,
             track_in_reverse=reverse,
             run_mem_encoder=run_mem_encoder,
             prev_sam_mask_logits=prev_sam_mask_logits,
@@ -1090,10 +1102,11 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         )
 
         # optionally offload the output to CPU memory to save GPU space
-        storage_device = inference_state["storage_device"]
+        storage_device = inference_state.storage_device
         maskmem_features = current_out["maskmem_features"]
         if maskmem_features is not None:
-            maskmem_features = maskmem_features.to(torch.bfloat16)
+            if storage_device.type == "cuda":
+                maskmem_features = maskmem_features.to(torch.bfloat16)
             maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
         pred_masks_gpu = current_out["pred_masks"]
         pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
@@ -1143,8 +1156,9 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         )
 
         # optionally offload the output to CPU memory to save GPU space
-        storage_device = inference_state["storage_device"]
-        maskmem_features = maskmem_features.to(torch.bfloat16)
+        storage_device = inference_state.storage_device
+        if storage_device.type == "cuda":
+            maskmem_features = maskmem_features.to(torch.bfloat16)
         maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         maskmem_pos_enc = self._get_maskmem_pos_enc(
@@ -1157,7 +1171,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         `maskmem_pos_enc` is the same across frames and objects, so we cache it as
         a constant in the inference session to reduce session storage size.
         """
-        model_constants = inference_state["constants"]
+        model_constants = inference_state.constants
         # "out_maskmem_pos_enc" should be either a list of tensors or None
         out_maskmem_pos_enc = current_out["maskmem_pos_enc"]
         if out_maskmem_pos_enc is not None:
@@ -1183,21 +1197,21 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         Remove an object id from the tracking state. If strict is True, we check whether
         the object id actually exists and raise an error if it doesn't exist.
         """
-        old_obj_idx_to_rm = inference_state["obj_id_to_idx"].get(obj_id, None)
+        old_obj_idx_to_rm = inference_state.obj_id_to_idx.get(obj_id, None)
         updated_frames = []
         # Check whether this object_id to remove actually exists and possibly raise an error.
         if old_obj_idx_to_rm is None:
             if not strict:
-                return inference_state["obj_ids"], updated_frames
+                return inference_state.obj_ids, updated_frames
             raise RuntimeError(
                 f"Cannot remove object id {obj_id} as it doesn't exist. "
-                f"All existing object ids: {inference_state['obj_ids']}."
+                f"All existing object ids: {inference_state.obj_ids}."
             )
 
         # If this is the only remaining object id, we simply reset the state.
-        if len(inference_state["obj_id_to_idx"]) == 1:
+        if len(inference_state.obj_id_to_idx) == 1:
             self.clear_all_points_in_video(inference_state)
-            return inference_state["obj_ids"], updated_frames
+            return inference_state.obj_ids, updated_frames
 
         # There are still remaining objects after removing this object id. In this case,
         # we need to delete the object storage from inference state tensors.
@@ -1206,10 +1220,10 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         # non-conditioning ones)
         obj_input_frames_inds = set()
         obj_input_frames_inds.update(
-            inference_state["point_inputs_per_obj"][old_obj_idx_to_rm]
+            inference_state.point_inputs_per_obj[old_obj_idx_to_rm]
         )
         obj_input_frames_inds.update(
-            inference_state["mask_inputs_per_obj"][old_obj_idx_to_rm]
+            inference_state.mask_inputs_per_obj[old_obj_idx_to_rm]
         )
         for frame_idx in obj_input_frames_inds:
             self.clear_all_points_in_frame(
@@ -1218,7 +1232,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
 
         # Step 1: Update the object id mapping (note that it must be done after Step 0,
         # since Step 0 still requires the old object id mappings in inference_state)
-        old_obj_ids = inference_state["obj_ids"]
+        old_obj_ids = inference_state.obj_ids
         old_obj_inds = list(range(len(old_obj_ids)))
         remain_old_obj_inds = old_obj_inds.copy()
         remain_old_obj_inds.remove(old_obj_idx_to_rm)
@@ -1226,9 +1240,9 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         new_obj_inds = list(range(len(new_obj_ids)))
         # build new mappings
         old_idx_to_new_idx = dict(zip(remain_old_obj_inds, new_obj_inds))
-        inference_state["obj_id_to_idx"] = dict(zip(new_obj_ids, new_obj_inds))
-        inference_state["obj_idx_to_id"] = dict(zip(new_obj_inds, new_obj_ids))
-        inference_state["obj_ids"] = new_obj_ids
+        inference_state.obj_id_to_idx = dict(zip(new_obj_ids, new_obj_inds))
+        inference_state.obj_idx_to_id = dict(zip(new_obj_inds, new_obj_ids))
+        inference_state.obj_ids = new_obj_ids
 
         # Step 2: For per-object tensor storage, we shift their obj_idx in the dict keys.
         # (note that "consolidated_frame_inds" doesn't need to be updated in this step as
@@ -1241,10 +1255,10 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                     new_kvs.append((old_idx_to_new_idx[k], v))
             container.update(new_kvs)
 
-        _map_keys(inference_state["point_inputs_per_obj"])
-        _map_keys(inference_state["mask_inputs_per_obj"])
-        _map_keys(inference_state["output_dict_per_obj"])
-        _map_keys(inference_state["temp_output_dict_per_obj"])
+        _map_keys(inference_state.point_inputs_per_obj)
+        _map_keys(inference_state.mask_inputs_per_obj)
+        _map_keys(inference_state.output_dict_per_obj)
+        _map_keys(inference_state.temp_output_dict_per_obj)
 
         # Step 3: For packed tensor storage, we index the remaining ids and rebuild the per-object slices.
         def _slice_state(output_dict, storage_key):
@@ -1270,13 +1284,13 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                     inference_state, frame_idx, out, storage_key
                 )
 
-        _slice_state(inference_state["output_dict"], "cond_frame_outputs")
-        _slice_state(inference_state["output_dict"], "non_cond_frame_outputs")
+        _slice_state(inference_state.output_dict, "cond_frame_outputs")
+        _slice_state(inference_state.output_dict, "non_cond_frame_outputs")
 
         # Step 4: Further collect the outputs on those frames in `obj_input_frames_inds`, which
         # could show an updated mask for objects previously occluded by the object being removed
         if need_output:
-            temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
+            temp_output_dict_per_obj = inference_state.temp_output_dict_per_obj
             for frame_idx in obj_input_frames_inds:
                 is_cond = any(
                     frame_idx in obj_temp_output_dict["cond_frame_outputs"]
@@ -1294,7 +1308,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
                 )
                 updated_frames.append((frame_idx, video_res_masks))
 
-        return inference_state["obj_ids"], updated_frames
+        return inference_state.obj_ids, updated_frames
 
     def _clear_non_cond_mem_around_input(self, inference_state, frame_idx):
         """
@@ -1310,7 +1324,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
         frame_idx_end = frame_idx + r * self.num_maskmem
         batch_size = self._get_obj_num(inference_state)
         for obj_idx in range(batch_size):
-            obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
+            obj_output_dict = inference_state.output_dict_per_obj[obj_idx]
             non_cond_frame_outputs = obj_output_dict["non_cond_frame_outputs"]
             for t in range(frame_idx_begin, frame_idx_end + 1):
                 non_cond_frame_outputs.pop(t, None)
