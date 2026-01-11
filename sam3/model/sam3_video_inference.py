@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
 import logging
+import time
 from collections import defaultdict
 
 import numpy as np
@@ -286,9 +287,11 @@ class Sam3VideoInference(Sam3VideoBase):
         # e.g., we output an object on frame 4 only if it becomes confirmed on frame 6.
         unconfirmed_status_delay = self.masklet_confirmation_consecutive_det_thresh - 1
         unconfirmed_obj_ids_per_frame = {}  # frame_idx -> hidden_obj_ids
-        for frame_idx in tqdm(
-            processing_order, desc="propagate_in_video", disable=self.rank > 0
-        ):
+        # for frame_idx in tqdm(
+        #     processing_order, desc="propagate_in_video", disable=self.rank > 0
+        # ):
+        for frame_idx in processing_order:
+            t_start_loop = time.perf_counter()
             out = self._run_single_frame_inference(inference_state, frame_idx, reverse)
 
             if self.hotstart_delay > 0:
@@ -352,7 +355,11 @@ class Sam3VideoInference(Sam3VideoBase):
                     )
                 else:
                     postprocessed_out = None  # no output on other GPUs
+                
                 yield yield_frame_idx, postprocessed_out
+            
+            if self.rank == 0:
+                print(f"[Frame {frame_idx}] Total loop iteration took: {time.perf_counter() - t_start_loop:.4f}s")
 
     def _run_single_frame_inference(self, inference_state, frame_idx, reverse):
         """
@@ -367,6 +374,7 @@ class Sam3VideoInference(Sam3VideoBase):
             inference_state["per_frame_geometric_prompt"][frame_idx] is not None
         )
         # run inference for the current frame
+        t0 = time.perf_counter()
         (
             obj_id_to_mask,
             obj_id_to_score,
@@ -392,6 +400,10 @@ class Sam3VideoInference(Sam3VideoBase):
             is_image_only=inference_state["is_image_only"],
             allow_new_detections=has_text_prompt or has_geometric_prompt,
         )
+        if self.rank == 0:
+            print(f"[Frame {frame_idx}] _det_track_one_frame wrapper call took: {time.perf_counter() - t0:.4f}s")
+
+        t_state_update = time.perf_counter()
         # update inference state
         inference_state["tracker_inference_states"] = tracker_states_local_new
         inference_state["tracker_metadata"] = tracker_metadata_new
@@ -511,6 +523,7 @@ class Sam3VideoInference(Sam3VideoBase):
                 ).squeeze(1)
             ) > 0
 
+        t_cpu_start = time.perf_counter()
         outputs = {
             "out_obj_ids": out_obj_ids.cpu().numpy(),
             "out_probs": out_probs.cpu().numpy(),
