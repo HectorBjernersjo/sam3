@@ -2,7 +2,8 @@
 
 import logging
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from typing import Literal
 
 import numpy as np
 import torch
@@ -58,6 +59,8 @@ class Sam3VideoInference(Sam3VideoBase):
         offload_video_to_cpu=False,
         async_loading_frames=False,
         video_loader_type="cv2",
+        cache_frame_outputs: Literal["gpu", "cpu", "none"] ="gpu",
+        max_cached_frames=None,
     ):
         """Initialize an inference state from `resource_path` (an image or a video)."""
         images, orig_height, orig_width = load_resource_as_video_frames(
@@ -84,6 +87,17 @@ class Sam3VideoInference(Sam3VideoBase):
         inference_state["tracker_metadata"] = {}
         inference_state["feature_cache"] = {}
         inference_state["cached_frame_outputs"] = {}
+        # Cache policy for per-frame outputs:
+        # - "gpu": keep cached masks on GPU (current behavior; can grow with #frames)
+        # - "cpu": keep cached masks on CPU (keeps fetch support; avoids GPU growth)
+        # - "none": do not cache per-frame outputs (best for streaming; breaks fetch)
+        if cache_frame_outputs not in {"gpu", "cpu", "none"}:
+            raise ValueError(
+                f"Invalid {cache_frame_outputs=}; expected one of {{'gpu','cpu','none'}}"
+            )
+        inference_state["cache_frame_outputs"] = cache_frame_outputs
+        inference_state["max_cached_frames"] = max_cached_frames
+        inference_state["cached_frame_outputs_order"] = deque()
         inference_state["action_history"] = []  # for logging user actions
         inference_state["is_image_only"] = is_image_type(resource_path)
         return inference_state
@@ -109,6 +123,8 @@ class Sam3VideoInference(Sam3VideoBase):
         inference_state["tracker_metadata"].clear()
         inference_state["feature_cache"].clear()
         inference_state["cached_frame_outputs"].clear()
+        if "cached_frame_outputs_order" in inference_state:
+            inference_state["cached_frame_outputs_order"].clear()
         inference_state["action_history"].clear()  # for logging user actions
 
     def _construct_initial_input_batch(self, inference_state, images):
@@ -542,6 +558,10 @@ class Sam3VideoInference(Sam3VideoBase):
         removed_obj_ids=None,
         unconfirmed_obj_ids=None,
     ):
+        cache_policy = inference_state.get("cache_frame_outputs", "gpu")
+        if cache_policy == "none":
+            return
+
         # Filter out suppressed, removed, and unconfirmed objects from the cache
         filtered_obj_id_to_mask = obj_id_to_mask.copy()
 
@@ -558,7 +578,40 @@ class Sam3VideoInference(Sam3VideoBase):
                 if obj_id in filtered_obj_id_to_mask:
                     del filtered_obj_id_to_mask[obj_id]
 
-        inference_state["cached_frame_outputs"][frame_idx] = filtered_obj_id_to_mask
+        if cache_policy == "cpu":
+            # Move cached tensors to CPU so GPU memory doesn't grow with #frames.
+            cpu_obj_id_to_mask = {}
+            for obj_id, mask in filtered_obj_id_to_mask.items():
+                if torch.is_tensor(mask):
+                    cpu_obj_id_to_mask[obj_id] = (
+                        mask.detach().to("cpu").contiguous()
+                    )
+                else:
+                    cpu_obj_id_to_mask[obj_id] = mask
+            cache_payload = cpu_obj_id_to_mask
+        else:
+            cache_payload = filtered_obj_id_to_mask
+
+        cached = inference_state["cached_frame_outputs"]
+        is_new_frame = frame_idx not in cached
+        cached[frame_idx] = cache_payload
+
+        # Optional eviction to bound memory, regardless of cache policy.
+        max_cached_frames = inference_state.get("max_cached_frames", None)
+        if max_cached_frames is not None:
+            if not isinstance(max_cached_frames, int) or max_cached_frames < 0:
+                raise ValueError(
+                    f"Invalid {max_cached_frames=}; expected a non-negative int or None"
+                )
+            order = inference_state.setdefault(
+                "cached_frame_outputs_order", deque()
+            )
+            if is_new_frame:
+                order.append(frame_idx)
+            # Evict oldest cached frames until within limit.
+            while len(cached) > max_cached_frames and len(order) > 0:
+                old_idx = order.popleft()
+                cached.pop(old_idx, None)
 
     def _build_tracker_output(
         self, inference_state, frame_idx, refined_obj_id_to_mask=None
@@ -1050,6 +1103,11 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
 
         # if fetch just return from output
         if propagation_type == "propagation_fetch":
+            if inference_state.get("cache_frame_outputs", "gpu") == "none":
+                raise RuntimeError(
+                    "propagation_fetch requires cached frame outputs, but caching is disabled "
+                    "(cache_frame_outputs='none'). Use cache_frame_outputs='cpu' or 'gpu'."
+                )
             for frame_idx in tqdm(processing_order):
                 if self.rank == 0:
                     obj_id_to_mask = inference_state["cached_frame_outputs"].get(

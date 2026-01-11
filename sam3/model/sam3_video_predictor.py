@@ -63,6 +63,8 @@ class Sam3VideoPredictor:
                 resource_path=request["resource_path"],
                 session_id=request.get("session_id", None),
                 offload_video_to_cpu=request.get("offload_video_to_cpu", False),
+                cache_frame_outputs=request.get("cache_frame_outputs", "gpu"),
+                max_cached_frames=request.get("max_cached_frames", None),
             )
         elif request_type == "add_prompt":
             return self.add_prompt(
@@ -102,7 +104,14 @@ class Sam3VideoPredictor:
         else:
             raise RuntimeError(f"invalid request type: {request_type}")
 
-    def start_session(self, resource_path, session_id=None, offload_video_to_cpu=False):
+    def start_session(
+        self,
+        resource_path,
+        session_id=None,
+        offload_video_to_cpu=False,
+        cache_frame_outputs="gpu",
+        max_cached_frames=None,
+    ):
         """
         Start a new inference session on an image or a video. Here `resource_path`
         can be either a path to an image file (for image inference) or an MP4 file
@@ -115,8 +124,11 @@ class Sam3VideoPredictor:
         # get an initial inference_state from the model
         inference_state = self.model.init_state(
             resource_path=resource_path,
+            offload_video_to_cpu=offload_video_to_cpu,
             async_loading_frames=self.async_loading_frames,
             video_loader_type=self.video_loader_type,
+            cache_frame_outputs=cache_frame_outputs,
+            max_cached_frames=max_cached_frames,
         )
         if not session_id:
             session_id = str(uuid.uuid4())
