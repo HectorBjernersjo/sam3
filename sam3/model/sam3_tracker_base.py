@@ -2,6 +2,7 @@
 
 import logging
 
+import time
 import torch
 import torch.nn.functional as F
 
@@ -570,6 +571,8 @@ class Sam3TrackerBase(torch.nn.Module):
         use_prev_mem_frame=True,
     ):
         """Fuse the current frame's visual feature map with previous memory."""
+        do_profile_print = True
+
         B = current_vision_feats[-1].size(1)  # batch size on this frame
         C = self.hidden_dim
         H, W = feat_sizes[-1]  # top-level (lowest-resolution) feature size
@@ -597,6 +600,15 @@ class Sam3TrackerBase(torch.nn.Module):
                 self.max_cond_frames_in_attn,
                 keep_first_cond_frame=self.keep_first_cond_frame,
             )
+            if do_profile_print:
+                print(
+                    f"[Frame {frame_idx}] PROF mem: "
+                    f"cond_total={len(cond_outputs)} cond_selected={len(selected_cond_outputs)} "
+                    f"noncond_total={len(output_dict['non_cond_frame_outputs'])} "
+                    f"use_memory_selection={self.use_memory_selection} num_maskmem={self.num_maskmem} "
+                    f"max_obj_ptrs_in_encoder={self.max_obj_ptrs_in_encoder} "
+                    f"max_cond_frames_in_attn={self.max_cond_frames_in_attn}"
+                )
             t_pos_and_prevs = [
                 ((frame_idx - t) * tpos_sign_mul, out, True)
                 for t, out in selected_cond_outputs.items()
@@ -608,9 +620,15 @@ class Sam3TrackerBase(torch.nn.Module):
             r = 1 if self.training else self.memory_temporal_stride_for_eval
 
             if self.use_memory_selection:
+                t_ff0 = time.perf_counter()
                 valid_indices = self.frame_filter(
                     output_dict, track_in_reverse, frame_idx, num_frames, r
                 )
+                if do_profile_print:
+                    print(
+                        f"[Frame {frame_idx}] PROF mem: frame_filter "
+                        f"valid_indices={len(valid_indices)} time={time.perf_counter()-t_ff0:.4f}s"
+                    )
 
             for t_pos in range(1, self.num_maskmem):
                 t_rel = self.num_maskmem - t_pos  # how many frames before current frame
@@ -648,6 +666,29 @@ class Sam3TrackerBase(torch.nn.Module):
                     # frames, we still attend to it as if it's a non-conditioning frame.
                     out = unselected_cond_outputs.get(prev_frame_idx, None)
                 t_pos_and_prevs.append((t_pos, out, False))
+
+            # Optional: summarize what we will actually use as spatial memory this frame
+            if do_profile_print:
+                usable = 0
+                on_cpu = 0
+                missing_feat = 0
+                for _, prev, _ in t_pos_and_prevs:
+                    if prev is None:
+                        continue
+                    mf = prev.get("maskmem_features", None)
+                    if mf is None:
+                        missing_feat += 1
+                        continue
+                    usable += 1
+                    try:
+                        if mf.device.type == "cpu":
+                            on_cpu += 1
+                    except Exception:
+                        pass
+                print(
+                    f"[Frame {frame_idx}] PROF mem: spatial_mem_frames "
+                    f"usable={usable} missing_maskmem={missing_feat} cpu_resident={on_cpu}"
+                )
 
             for t_pos, prev, is_selected_cond_frame in t_pos_and_prevs:
                 if prev is None:

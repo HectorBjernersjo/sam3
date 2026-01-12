@@ -456,15 +456,18 @@ class Sam3VideoBase(nn.Module):
         tracker_states_local: List[Any],
         tracker_metadata_prev: Dict[str, npt.NDArray],
     ):
+        t_profile0 = time.perf_counter()
         # Step 1: propagate the local SAM2 states to get the current frame's prediction
         # `low_res_masks_local` of the existing masklets on this GPU
         # - obj_ids_local: List[int] -- list of object IDs
         # - low_res_masks_local: Tensor -- (num_local_obj, H_mask, W_mask)
+        t0 = time.perf_counter()
         obj_ids_local, low_res_masks_local, obj_scores_local = (
             self._propogate_tracker_one_frame_local_gpu(
                 tracker_states_local, frame_idx=frame_idx, reverse=reverse
             )
         )
+        local_prop_s = time.perf_counter() - t0
 
         assert np.all(
             obj_ids_local == tracker_metadata_prev["obj_ids_per_gpu"][self.rank]
@@ -475,6 +478,7 @@ class Sam3VideoBase(nn.Module):
         # Step 2: all-gather `low_res_masks_local` into `low_res_masks_global`
         # - low_res_masks_global: Tensor -- (num_global_obj, H_mask, W_mask)
         _, H_mask, W_mask = low_res_masks_local.shape
+        t1 = time.perf_counter()
         if self.world_size > 1:
             # `low_res_masks_local` and `obj_scores_local` need to be contiguous and float32
             # (they could be non-contiguous due to slicing and/or bfloat16 due to autocast)
@@ -498,6 +502,16 @@ class Sam3VideoBase(nn.Module):
         else:
             low_res_masks_global = low_res_masks_local
             obj_scores_global = obj_scores_local
+        gather_s = time.perf_counter() - t1
+        total_s = time.perf_counter() - t_profile0
+        num_local = int(low_res_masks_local.size(0))
+        num_global = int(low_res_masks_global.size(0))
+        num_states = len(tracker_states_local)
+        print(
+            f"[Frame {frame_idx}] PROF propagation: "
+            f"rank={self.rank}/{self.world_size} {num_states=} {num_local=} {num_global=} "
+            f"local_prop={local_prop_s:.4f}s gather={gather_s:.4f}s total={total_s:.4f}s"
+        )
         return low_res_masks_global, obj_scores_global
 
     def _recondition_masklets(
@@ -564,6 +578,7 @@ class Sam3VideoBase(nn.Module):
         tracker_states_local: List[Any],
         is_image_only: bool = False,
     ):
+        t_plan0 = time.perf_counter()
         # initialize new metadata from previous metadata (its values will be updated later)
         tracker_metadata_new = {
             "obj_ids_per_gpu": deepcopy(tracker_metadata_prev["obj_ids_per_gpu"]),
@@ -585,6 +600,7 @@ class Sam3VideoBase(nn.Module):
         det_scores_np: npt.NDArray = det_out["scores"].float().cpu().numpy()
         det_bbox_xyxy: Tensor = det_out["bbox"]
         if self.rank == 0:
+            t_assoc0 = time.perf_counter()
             # a) match detector and tracker masks and find new objects
             (
                 new_det_fa_inds,
@@ -597,6 +613,13 @@ class Sam3VideoBase(nn.Module):
                 det_scores_np=det_scores_np,
                 trk_masks=tracker_low_res_masks_global,
                 trk_obj_ids=tracker_metadata_prev["obj_ids_all_gpu"],
+            )
+            assoc_s = time.perf_counter() - t_assoc0
+            n_det = int(det_mask_preds.size(0))
+            n_trk = int(tracker_low_res_masks_global.size(0))
+            print(
+                f"[Frame {frame_idx}] PROF planning: associate_det_trk "
+                f"rank={self.rank}/{self.world_size} n_det={n_det} n_trk={n_trk} time={assoc_s:.4f}s"
             )
             if self.suppress_det_close_to_boundary:
                 keep = self._suppress_detections_close_to_boundary(
@@ -634,6 +657,7 @@ class Sam3VideoBase(nn.Module):
             # we avoid broadcasting them to other GPUs to save communication cost, assuming
             # that `rank0_metadata` is not needed by other GPUs
             rank0_metadata_new = deepcopy(tracker_metadata_prev["rank0_metadata"])
+            t_hot0 = time.perf_counter()
             if not hasattr(self, "_warm_up_complete") or self._warm_up_complete:
                 obj_ids_newly_removed, rank0_metadata_new = self._process_hotstart(
                     frame_idx=frame_idx,
@@ -649,6 +673,11 @@ class Sam3VideoBase(nn.Module):
             else:
                 # if warm-up is not complete, we don't remove any objects
                 obj_ids_newly_removed = set()
+            hot_s = time.perf_counter() - t_hot0
+            print(
+                f"[Frame {frame_idx}] PROF planning: hotstart "
+                f"rank={self.rank}/{self.world_size} newly_removed={len(obj_ids_newly_removed)} time={hot_s:.4f}s"
+            )
             tracker_metadata_new["rank0_metadata"] = rank0_metadata_new
 
         # Step 2: broadcast the update plan to other GPUs
@@ -775,6 +804,7 @@ class Sam3VideoBase(nn.Module):
 
         # Recondition if periodic or IoU condition met
         if should_recondition_periodic or should_recondition_iou:
+            t_rec0 = time.perf_counter()
             self._recondition_masklets(
                 frame_idx,
                 det_out,
@@ -783,11 +813,17 @@ class Sam3VideoBase(nn.Module):
                 tracker_metadata_prev,
                 tracker_obj_scores_global,
             )
+            rec_s = time.perf_counter() - t_rec0
+            print(
+                f"[Frame {frame_idx}] PROF planning: recondition "
+                f"rank={self.rank}/{self.world_size} num={len(reconditioned_obj_ids)} time={rec_s:.4f}s"
+            )
 
         # Step 4: Run SAM2 memory encoder on the current frame's prediction masks
         # This is done on all GPUs
         batch_size = tracker_low_res_masks_global.size(0)
         if batch_size > 0:
+            t_mem0 = time.perf_counter()
             if not hasattr(self, "_warm_up_complete") or self._warm_up_complete:
                 if self.suppress_overlapping_based_on_recent_occlusion_threshold > 0.0:
                     # NOTE: tracker_low_res_masks_global is updated in-place then returned
@@ -807,6 +843,11 @@ class Sam3VideoBase(nn.Module):
                 frame_idx,
                 tracker_metadata=tracker_metadata_prev,
                 low_res_masks=tracker_low_res_masks_global,
+            )
+            mem_s = time.perf_counter() - t_mem0
+            print(
+                f"[Frame {frame_idx}] PROF planning: update_memories "
+                f"rank={self.rank}/{self.world_size} batch_size={int(batch_size)} time={mem_s:.4f}s"
             )
 
         # Step 4: update the SAM2 metadata based on the update plan
@@ -864,6 +905,19 @@ class Sam3VideoBase(nn.Module):
             )
             tracker_metadata_new["rank0_metadata"] = rank0_metadata
 
+        total_s = time.perf_counter() - t_plan0
+        num_obj_prev = int(np.sum(tracker_metadata_prev["num_obj_per_gpu"]))
+        num_cond_states = len(tracker_states_local)
+        new_det_ct = (
+            len(tracker_update_plan["new_det_fa_inds"])
+            if tracker_update_plan.get("new_det_fa_inds") is not None
+            else -1
+        )
+        print(
+            f"[Frame {frame_idx}] PROF planning: total={total_s:.4f}s "
+            f"rank={self.rank}/{self.world_size} num_obj_prev={num_obj_prev} num_states={num_cond_states} "
+            f"new_det_ct={new_det_ct}"
+        )
         return tracker_update_plan, tracker_metadata_new
 
     def _suppress_overlapping_based_on_recent_occlusion(

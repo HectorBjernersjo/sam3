@@ -376,6 +376,7 @@ class Sam3VideoInference(Sam3VideoBase):
             
             if self.rank == 0:
                 print(f"[Frame {frame_idx}] Total loop iteration took: {time.perf_counter() - t_start_loop:.4f}s")
+                print()
 
     def _run_single_frame_inference(self, inference_state, frame_idx, reverse):
         """
@@ -416,8 +417,6 @@ class Sam3VideoInference(Sam3VideoBase):
             is_image_only=inference_state["is_image_only"],
             allow_new_detections=has_text_prompt or has_geometric_prompt,
         )
-        if self.rank == 0:
-            print(f"[Frame {frame_idx}] _det_track_one_frame wrapper call took: {time.perf_counter() - t0:.4f}s")
 
         t_state_update = time.perf_counter()
         # update inference state
